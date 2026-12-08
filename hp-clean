@@ -1,0 +1,2048 @@
+#!/usr/bin/env python3
+"""
+hp-clean: Otomasi bersih-bersih file & foto HP Android (Termux).
+Aman: file dipindahkan ke folder karantina (_ReviewHapus) dulu, bisa di-restore 100%,
+dan dilengkapi mode Web UI lokal agar bisa review foto/video secara visual.
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import datetime
+import hashlib
+import html
+import http.server
+import json
+import mimetypes
+import os
+import pathlib
+import re
+import secrets
+import shutil
+import socket
+import socketserver
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+from dataclasses import dataclass, asdict
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+STORAGE_ROOT = pathlib.Path("/storage/emulated/0")
+QUARANTINE_DIR = STORAGE_ROOT / "_ReviewHapus"
+MANIFEST_PATH = QUARANTINE_DIR / "_manifest.json"
+
+DEFAULT_SCAN_DIRS = [
+    "DCIM",
+    "Pictures",
+    "Download",
+    "Movies",
+    "Documents",
+    "Music",
+    "Extract",
+    "Android/media/com.whatsapp",
+    "Android/media/com.whatsapp.w4b",
+    "Android/media/org.telegram.messenger",
+    "Android/media/com.instagram.android",
+    "Android/media/com.facebook.orca",
+]
+
+SKIP_DIR_NAMES = {
+    "_ReviewHapus",
+    ".thumbnails",
+    ".trash",
+    ".Trash",
+    ".trashed",
+    ".cache",
+    ".DataStorage",
+    ".Uc2DataStorage",
+    ".UTSystemConfig",
+    ".Uc2UTSystemConfig",
+    ".sandisk",
+    "Android/data",
+    "Android/obb",
+}
+
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".heif", ".bmp", ".avif"}
+VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".3gp", ".flv", ".m4v", ".ts"}
+AUDIO_EXTS = {".mp3", ".m4a", ".wav", ".ogg", ".opus", ".flac", ".aac"}
+ARCHIVE_EXTS = {".zip", ".rar", ".7z", ".tar", ".gz", ".xz", ".bz2", ".iso"}
+DOC_EXTS = {".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".csv", ".md", ".epub"}
+APK_EXTS = {".apk", ".xapk", ".apks", ".apkm"}
+JUNK_EXTS = {".tmp", ".temp", ".log", ".bak", ".crdownload", ".part"}
+
+# ANSI colors for Termux readability
+class C:
+    RESET = "\033[0m"
+    BOLD = "\033[1m"
+    DIM = "\033[2m"
+    RED = "\033[31m"
+    GREEN = "\033[32m"
+    YELLOW = "\033[33m"
+    BLUE = "\033[34m"
+    MAGENTA = "\033[35m"
+    CYAN = "\033[36m"
+
+    @classmethod
+    def disable(cls) -> None:
+        for attr in ("RESET", "BOLD", "DIM", "RED", "GREEN", "YELLOW", "BLUE", "MAGENTA", "CYAN"):
+            setattr(cls, attr, "")
+
+
+if not sys.stdout.isatty():
+    C.disable()
+
+
+def fmt_size(num_bytes: int) -> str:
+    size = float(num_bytes)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if size < 1024.0 or unit == "TB":
+            if unit == "B":
+                return f"{int(size)} B"
+            return f"{size:.1f} {unit}"
+        size /= 1024.0
+    return f"{num_bytes} B"
+
+
+def fmt_age(mtime: float) -> str:
+    days = int((time.time() - mtime) // 86400)
+    if days <= 0:
+        return "hari ini"
+    if days == 1:
+        return "1 hari lalu"
+    if days < 30:
+        return f"{days} hari lalu"
+    if days < 365:
+        months = days // 30
+        return f"{months} bln lalu"
+    years = days // 365
+    return f"{years} thn lalu"
+
+
+def rel_storage(path: pathlib.Path) -> str:
+    try:
+        return str(path.relative_to(STORAGE_ROOT))
+    except ValueError:
+        return str(path)
+
+
+def is_within_storage(path: pathlib.Path) -> bool:
+    try:
+        resolved = path.resolve()
+        root_resolved = STORAGE_ROOT.resolve()
+        return resolved == root_resolved or root_resolved in resolved.parents
+    except OSError:
+        return False
+
+
+def classify_file(path: pathlib.Path) -> str:
+    ext = path.suffix.lower()
+    rel_lower = rel_storage(path).lower()
+    name_lower = path.name.lower()
+
+    if ext in IMAGE_EXTS:
+        if "screenshot" in rel_lower or name_lower.startswith("screenshot"):
+            return "Screenshot"
+        return "Foto"
+    if ext in VIDEO_EXTS:
+        return "Video"
+    if ext in APK_EXTS:
+        return "APK"
+    if ext in ARCHIVE_EXTS:
+        return "Arsip"
+    if ext in DOC_EXTS:
+        return "Dokumen"
+    if ext in AUDIO_EXTS:
+        return "Audio"
+    return "Lainnya"
+
+
+def is_screenshot(path: pathlib.Path) -> bool:
+    ext = path.suffix.lower()
+    if ext not in IMAGE_EXTS:
+        return False
+    parts_lower = [p.lower() for p in path.parts]
+    name_lower = path.name.lower()
+    if "screenshots" in parts_lower or "screenshot" in parts_lower:
+        return True
+    if name_lower.startswith(("screenshot", "scr_", "screen_")):
+        return True
+    return False
+
+
+@dataclass
+class FileEntry:
+    path: str
+    rel: str
+    name: str
+    size: int
+    mtime: float
+    ext: str
+    category: str
+
+
+def resolve_scan_roots(custom_path: Optional[str] = None) -> List[pathlib.Path]:
+    if custom_path:
+        p = pathlib.Path(custom_path).expanduser()
+        if not p.is_absolute():
+            cand = STORAGE_ROOT / p
+            if cand.exists():
+                p = cand
+        if not p.exists():
+            raise FileNotFoundError(f"Folder tidak ditemukan: {p}")
+        return [p]
+
+    roots: List[pathlib.Path] = []
+    for rel in DEFAULT_SCAN_DIRS:
+        p = STORAGE_ROOT / rel
+        if p.exists() and p.is_dir():
+            roots.append(p)
+    # Also include top-level loose files in STORAGE_ROOT via direct scan later if needed
+    return roots
+
+
+def iter_files(
+    roots: Sequence[pathlib.Path],
+    include_hidden: bool = False,
+    include_top_files: bool = False,
+) -> Iterable[FileEntry]:
+    seen_inodes = set()
+
+    def _yield_file(full_path: pathlib.Path) -> Optional[FileEntry]:
+        try:
+            st = full_path.stat()
+        except OSError:
+            return None
+        key = (st.st_dev, st.st_ino)
+        if key in seen_inodes:
+            return None
+        seen_inodes.add(key)
+        return FileEntry(
+            path=str(full_path),
+            rel=rel_storage(full_path),
+            name=full_path.name,
+            size=st.st_size,
+            mtime=st.st_mtime,
+            ext=full_path.suffix.lower(),
+            category=classify_file(full_path),
+        )
+
+    if include_top_files and STORAGE_ROOT.exists():
+        try:
+            for item in STORAGE_ROOT.iterdir():
+                if item.is_file() and (include_hidden or not item.name.startswith(".")):
+                    fe = _yield_file(item)
+                    if fe:
+                        yield fe
+        except OSError:
+            pass
+
+    for root in roots:
+        if root.is_file():
+            fe = _yield_file(root)
+            if fe:
+                yield fe
+            continue
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            dp = pathlib.Path(dirpath)
+            rel_dp = rel_storage(dp)
+            # Prune skipped and hidden dirs in-place
+            kept_dirs = []
+            for d in dirnames:
+                if d in SKIP_DIR_NAMES:
+                    continue
+                if f"{rel_dp}/{d}" in SKIP_DIR_NAMES:
+                    continue
+                if not include_hidden and d.startswith("."):
+                    continue
+                kept_dirs.append(d)
+            dirnames[:] = kept_dirs
+
+            for fn in filenames:
+                if not include_hidden and fn.startswith("."):
+                    continue
+                fe = _yield_file(dp / fn)
+                if fe:
+                    yield fe
+
+
+# -------------------- Quarantine & Restore --------------------
+
+def load_manifest() -> Dict[str, Any]:
+    if not MANIFEST_PATH.exists():
+        return {"items": []}
+    try:
+        with MANIFEST_PATH.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and isinstance(data.get("items"), list):
+            return data
+    except Exception:
+        pass
+    return {"items": []}
+
+
+def save_manifest(data: Dict[str, Any]) -> None:
+    QUARANTINE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = MANIFEST_PATH.with_suffix(".json.tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, MANIFEST_PATH)
+
+
+def unique_dest_path(dest_dir: pathlib.Path, filename: str) -> pathlib.Path:
+    candidate = dest_dir / filename
+    if not candidate.exists():
+        return candidate
+    stem = candidate.stem
+    suffix = candidate.suffix
+    i = 1
+    while True:
+        candidate = dest_dir / f"{stem}_{i}{suffix}"
+        if not candidate.exists():
+            return candidate
+        i += 1
+
+
+def quarantine_files(paths: Sequence[str], category: str = "manual") -> Dict[str, Any]:
+    safe_cat = re.sub(r"[^a-zA-Z0-9_\-]", "_", category.strip() or "manual")
+    dest_dir = QUARANTINE_DIR / safe_cat
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    manifest = load_manifest()
+    moved = []
+    errors = []
+    total_bytes = 0
+
+    for raw_p in paths:
+        src = pathlib.Path(raw_p)
+        try:
+            if not src.exists() or not src.is_file():
+                errors.append({"path": raw_p, "error": "File tidak ditemukan"})
+                continue
+            if not is_within_storage(src):
+                errors.append({"path": raw_p, "error": "Di luar storage HP"})
+                continue
+            if QUARANTINE_DIR.resolve() in src.resolve().parents:
+                errors.append({"path": raw_p, "error": "Sudah di dalam karantina"})
+                continue
+
+            size = src.stat().st_size
+            dst = unique_dest_path(dest_dir, src.name)
+            shutil.move(str(src), str(dst))
+            item = {
+                "id": secrets.token_hex(6),
+                "original_path": str(src),
+                "original_rel": rel_storage(src),
+                "quarantine_path": str(dst),
+                "quarantine_rel": rel_storage(dst),
+                "size": size,
+                "category": safe_cat,
+                "moved_at": datetime.datetime.now().isoformat(timespec="seconds"),
+            }
+            manifest["items"].append(item)
+            moved.append(item)
+            total_bytes += size
+        except Exception as e:
+            errors.append({"path": raw_p, "error": str(e)})
+
+    if moved:
+        save_manifest(manifest)
+
+    return {
+        "moved_count": len(moved),
+        "moved_bytes": total_bytes,
+        "moved": moved,
+        "errors": errors,
+    }
+
+
+def list_quarantine() -> List[Dict[str, Any]]:
+    manifest = load_manifest()
+    live_items = []
+    changed = False
+    for item in manifest.get("items", []):
+        qp = pathlib.Path(item["quarantine_path"])
+        if qp.exists():
+            live_items.append(item)
+        else:
+            changed = True
+    if changed:
+        manifest["items"] = live_items
+        save_manifest(manifest)
+    return live_items
+
+
+def restore_quarantine(
+    item_ids: Optional[Sequence[str]] = None,
+    category: Optional[str] = None,
+    restore_all: bool = False,
+) -> Dict[str, Any]:
+    manifest = load_manifest()
+    items = manifest.get("items", [])
+    id_set = set(item_ids or [])
+
+    remaining = []
+    restored = []
+    errors = []
+
+    for item in items:
+        should_restore = (
+            restore_all
+            or (category and item.get("category") == category)
+            or (item.get("id") in id_set)
+        )
+        if not should_restore:
+            remaining.append(item)
+            continue
+
+        qpath = pathlib.Path(item["quarantine_path"])
+        orig = pathlib.Path(item["original_path"])
+        if not qpath.exists():
+            errors.append({"id": item["id"], "error": "File di karantina sudah tidak ada"})
+            continue
+
+        try:
+            orig.parent.mkdir(parents=True, exist_ok=True)
+            target = orig
+            if target.exists():
+                target = unique_dest_path(orig.parent, orig.name)
+            shutil.move(str(qpath), str(target))
+            restored.append({**item, "restored_to": str(target)})
+        except Exception as e:
+            errors.append({"id": item["id"], "error": str(e)})
+            remaining.append(item)
+
+    manifest["items"] = remaining
+    save_manifest(manifest)
+    cleanup_empty_quarantine_dirs()
+    return {
+        "restored_count": len(restored),
+        "restored_bytes": sum(i.get("size", 0) for i in restored),
+        "errors": errors,
+    }
+
+
+def empty_quarantine(
+    item_ids: Optional[Sequence[str]] = None,
+    category: Optional[str] = None,
+    delete_all: bool = False,
+) -> Dict[str, Any]:
+    manifest = load_manifest()
+    items = manifest.get("items", [])
+    id_set = set(item_ids or [])
+
+    remaining = []
+    deleted_count = 0
+    deleted_bytes = 0
+    errors = []
+
+    for item in items:
+        should_del = (
+            delete_all
+            or (category and item.get("category") == category)
+            or (item.get("id") in id_set)
+        )
+        if not should_del:
+            remaining.append(item)
+            continue
+
+        qpath = pathlib.Path(item["quarantine_path"])
+        try:
+            if qpath.exists():
+                size = qpath.stat().st_size
+                qpath.unlink()
+                deleted_bytes += size
+            deleted_count += 1
+        except Exception as e:
+            errors.append({"id": item["id"], "error": str(e)})
+            remaining.append(item)
+
+    manifest["items"] = remaining
+    save_manifest(manifest)
+    cleanup_empty_quarantine_dirs()
+    return {
+        "deleted_count": deleted_count,
+        "deleted_bytes": deleted_bytes,
+        "errors": errors,
+    }
+
+
+def cleanup_empty_quarantine_dirs() -> None:
+    if not QUARANTINE_DIR.exists():
+        return
+    for d in sorted(QUARANTINE_DIR.rglob("*"), reverse=True):
+        if d.is_dir():
+            try:
+                d.rmdir()
+            except OSError:
+                pass
+
+
+# -------------------- Scanners --------------------
+
+def scan_audit(custom_path: Optional[str] = None) -> Dict[str, Any]:
+    roots = resolve_scan_roots(custom_path)
+    folder_stats: Dict[str, Dict[str, int]] = collections.defaultdict(lambda: {"size": 0, "count": 0})
+    cat_stats: Dict[str, Dict[str, int]] = collections.defaultdict(lambda: {"size": 0, "count": 0})
+    total_size = 0
+    total_files = 0
+
+    for fe in iter_files(roots, include_top_files=(custom_path is None)):
+        total_size += fe.size
+        total_files += 1
+        parts = pathlib.Path(fe.rel).parts
+        if len(parts) >= 3 and parts[0] == "Android" and parts[1] == "media":
+            top = "/".join(parts[:3])
+        elif len(parts) >= 2 and parts[0] in ("DCIM", "Pictures"):
+            top = "/".join(parts[:2])
+        elif len(parts) >= 1:
+            top = parts[0]
+        else:
+            top = "(root)"
+        folder_stats[top]["size"] += fe.size
+        folder_stats[top]["count"] += 1
+
+        cat_stats[fe.category]["size"] += fe.size
+        cat_stats[fe.category]["count"] += 1
+
+    try:
+        disk = shutil.disk_usage(STORAGE_ROOT)
+        disk_info = {
+            "total": disk.total,
+            "used": disk.used,
+            "free": disk.free,
+            "used_pct": round(disk.used / disk.total * 100, 1) if disk.total else 0.0,
+        }
+    except OSError:
+        disk_info = None
+
+    top_folders = sorted(
+        [{"folder": k, "size": v["size"], "count": v["count"]} for k, v in folder_stats.items()],
+        key=lambda x: x["size"],
+        reverse=True,
+    )
+    categories = sorted(
+        [{"category": k, "size": v["size"], "count": v["count"]} for k, v in cat_stats.items()],
+        key=lambda x: x["size"],
+        reverse=True,
+    )
+
+    return {
+        "total_size": total_size,
+        "total_files": total_files,
+        "disk": disk_info,
+        "top_folders": top_folders,
+        "categories": categories,
+    }
+
+
+def _quick_hash(path: str, size: int, chunk: int = 16384) -> Optional[str]:
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            if size <= chunk * 3:
+                h.update(f.read())
+            else:
+                h.update(f.read(chunk))
+                f.seek(size // 2)
+                h.update(f.read(chunk))
+                f.seek(max(0, size - chunk))
+                h.update(f.read(chunk))
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def _full_hash(path: str, chunk: int = 1024 * 1024) -> Optional[str]:
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            while True:
+                data = f.read(chunk)
+                if not data:
+                    break
+                h.update(data)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def _keep_priority(fe: FileEntry) -> Tuple[int, int, float]:
+    """Lower tuple = higher priority to KEEP as original."""
+    rel_l = fe.rel.lower()
+    if rel_l.startswith("dcim/camera/"):
+        rank = 0
+    elif rel_l.startswith("dcim/") and "screenshot" not in rel_l:
+        rank = 1
+    elif rel_l.startswith("documents/"):
+        rank = 2
+    elif rel_l.startswith("pictures/") and "screenshot" not in rel_l:
+        rank = 3
+    elif rel_l.startswith("movies/") or rel_l.startswith("music/"):
+        rank = 4
+    elif rel_l.startswith("download/"):
+        rank = 5
+    elif "/sent/" in rel_l:
+        rank = 8
+    elif "whatsapp" in rel_l or "telegram" in rel_l:
+        rank = 6
+    else:
+        rank = 7
+    return (rank, len(fe.rel), fe.mtime)
+
+
+def scan_duplicates(
+    custom_path: Optional[str] = None,
+    min_kb: int = 10,
+    only_media: bool = False,
+) -> Dict[str, Any]:
+    roots = resolve_scan_roots(custom_path)
+    min_bytes = max(1, min_kb * 1024)
+
+    by_size: Dict[int, List[FileEntry]] = collections.defaultdict(list)
+    scanned = 0
+    for fe in iter_files(roots, include_top_files=(custom_path is None)):
+        scanned += 1
+        if fe.size < min_bytes:
+            continue
+        if only_media and fe.ext not in IMAGE_EXTS and fe.ext not in VIDEO_EXTS:
+            continue
+        by_size[fe.size].append(fe)
+
+    # Phase 2: quick partial hash
+    by_qhash: Dict[Tuple[int, str], List[FileEntry]] = collections.defaultdict(list)
+    for size, entries in by_size.items():
+        if len(entries) < 2:
+            continue
+        for fe in entries:
+            qh = _quick_hash(fe.path, fe.size)
+            if qh:
+                by_qhash[(size, qh)].append(fe)
+
+    # Phase 3: full hash
+    by_fhash: Dict[str, List[FileEntry]] = collections.defaultdict(list)
+    for (_, _), entries in by_qhash.items():
+        if len(entries) < 2:
+            continue
+        for fe in entries:
+            fh = _full_hash(fe.path)
+            if fh:
+                by_fhash[fh].append(fe)
+
+    groups = []
+    reclaimable_bytes = 0
+    duplicate_count = 0
+
+    for fh, entries in by_fhash.items():
+        if len(entries) < 2:
+            continue
+        entries_sorted = sorted(entries, key=_keep_priority)
+        keep = entries_sorted[0]
+        dupes = entries_sorted[1:]
+        wasted = sum(d.size for d in dupes)
+        reclaimable_bytes += wasted
+        duplicate_count += len(dupes)
+        groups.append({
+            "hash": fh[:12],
+            "size": keep.size,
+            "wasted_bytes": wasted,
+            "keep": asdict(keep),
+            "duplicates": [asdict(d) for d in dupes],
+        })
+
+    groups.sort(key=lambda g: g["wasted_bytes"], reverse=True)
+    return {
+        "scanned_files": scanned,
+        "group_count": len(groups),
+        "duplicate_count": duplicate_count,
+        "reclaimable_bytes": reclaimable_bytes,
+        "groups": groups,
+    }
+
+
+def scan_screenshots(days: int = 30, custom_path: Optional[str] = None) -> Dict[str, Any]:
+    roots = resolve_scan_roots(custom_path)
+    cutoff = time.time() - days * 86400
+    items: List[Dict[str, Any]] = []
+    total_size = 0
+
+    for fe in iter_files(roots):
+        if is_screenshot(pathlib.Path(fe.path)) and fe.mtime <= cutoff:
+            items.append(asdict(fe))
+            total_size += fe.size
+
+    items.sort(key=lambda x: x["mtime"])  # oldest first
+    return {
+        "days": days,
+        "count": len(items),
+        "total_size": total_size,
+        "items": items,
+    }
+
+
+def scan_large_files(
+    min_mb: float = 50.0,
+    limit: int = 100,
+    custom_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    roots = resolve_scan_roots(custom_path)
+    min_bytes = int(min_mb * 1024 * 1024)
+    items: List[Dict[str, Any]] = []
+
+    for fe in iter_files(roots, include_top_files=(custom_path is None)):
+        if fe.size >= min_bytes:
+            items.append(asdict(fe))
+
+    items.sort(key=lambda x: x["size"], reverse=True)
+    total_all = sum(x["size"] for x in items)
+    return {
+        "min_mb": min_mb,
+        "total_count": len(items),
+        "total_size": total_all,
+        "items": items[:limit],
+    }
+
+
+def scan_junk(custom_path: Optional[str] = None) -> Dict[str, Any]:
+    roots = resolve_scan_roots(custom_path)
+    buckets: Dict[str, List[Dict[str, Any]]] = {
+        "apk": [],
+        "whatsapp_sent": [],
+        "empty_files": [],
+        "temp_files": [],
+        "old_archives": [],
+    }
+    cutoff_archive = time.time() - 60 * 86400
+
+    for fe in iter_files(roots, include_top_files=(custom_path is None)):
+        rel_l = fe.rel.lower()
+        d = asdict(fe)
+        if fe.size == 0:
+            buckets["empty_files"].append(d)
+        elif fe.ext in APK_EXTS:
+            buckets["apk"].append(d)
+        elif fe.ext in JUNK_EXTS:
+            buckets["temp_files"].append(d)
+        elif ("whatsapp" in rel_l) and ("/sent/" in rel_l):
+            buckets["whatsapp_sent"].append(d)
+        elif fe.ext in ARCHIVE_EXTS and fe.mtime <= cutoff_archive:
+            buckets["old_archives"].append(d)
+
+    for k in buckets:
+        buckets[k].sort(key=lambda x: x["size"], reverse=True)
+
+    summary = {
+        k: {
+            "count": len(v),
+            "size": sum(x["size"] for x in v),
+            "items": v,
+        }
+        for k, v in buckets.items()
+    }
+    total_size = sum(v["size"] for v in summary.values())
+    total_count = sum(v["count"] for v in summary.values())
+    return {
+        "total_count": total_count,
+        "total_size": total_size,
+        "buckets": summary,
+    }
+
+
+def list_browse_folders() -> List[Dict[str, Any]]:
+    candidates = [
+        "DCIM/Camera",
+        "DCIM/Screenshots",
+        "DCIM/ScreenRecorder",
+        "Pictures",
+        "Pictures/Screenshots",
+        "Download",
+        "Movies",
+        "Documents",
+        "Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Images",
+        "Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Video",
+        "Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Documents",
+        "Android/media/com.whatsapp.w4b/WhatsApp Business/Media/WhatsApp Business Images",
+        "Android/media/org.telegram.messenger/Telegram/Telegram Images",
+        "Android/media/org.telegram.messenger/Telegram/Telegram Video",
+    ]
+    found = []
+    seen = set()
+    # Add dynamic subfolders of DCIM and Pictures too
+    for base in ("DCIM", "Pictures"):
+        bp = STORAGE_ROOT / base
+        if bp.exists():
+            try:
+                for sub in sorted(bp.iterdir()):
+                    if sub.is_dir() and not sub.name.startswith("."):
+                        candidates.append(f"{base}/{sub.name}")
+            except OSError:
+                pass
+
+    for rel in candidates:
+        if rel in seen:
+            continue
+        p = STORAGE_ROOT / rel
+        if p.exists() and p.is_dir():
+            seen.add(rel)
+            found.append({"rel": rel, "label": rel})
+    return found
+
+
+def browse_folder_files(
+    folder_rel: str,
+    sort_by: str = "newest",
+    media_only: bool = False,
+    offset: int = 0,
+    limit: int = 60,
+) -> Dict[str, Any]:
+    target = (STORAGE_ROOT / folder_rel).resolve()
+    if not is_within_storage(target) or not target.exists() or not target.is_dir():
+        raise ValueError("Folder tidak valid")
+
+    entries: List[Dict[str, Any]] = []
+    # Direct files + recursive if small/normal
+    for fe in iter_files([target]):
+        if media_only and fe.ext not in IMAGE_EXTS and fe.ext not in VIDEO_EXTS:
+            continue
+        entries.append(asdict(fe))
+
+    if sort_by == "largest":
+        entries.sort(key=lambda x: x["size"], reverse=True)
+    elif sort_by == "oldest":
+        entries.sort(key=lambda x: x["mtime"])
+    else:
+        entries.sort(key=lambda x: x["mtime"], reverse=True)
+
+    total_size = sum(x["size"] for x in entries)
+    return {
+        "folder": folder_rel,
+        "total_count": len(entries),
+        "total_size": total_size,
+        "offset": offset,
+        "limit": limit,
+        "items": entries[offset : offset + limit],
+    }
+
+
+# -------------------- Web UI (Mobile Gallery Cleaner) --------------------
+
+WEB_HTML = r"""<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>hp-clean — Bersih-Bersih HP</title>
+<style>
+  :root {
+    --bg: #0f1117;
+    --card: #181c25;
+    --card2: #202634;
+    --border: #2c3446;
+    --text: #eef2f8;
+    --muted: #9aa6be;
+    --accent: #4f8cff;
+    --danger: #ef5350;
+    --ok: #34c77b;
+    --warn: #f5b041;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body {
+    margin: 0; font-family: system-ui, -apple-system, Roboto, sans-serif;
+    background: var(--bg); color: var(--text); padding-bottom: 84px;
+  }
+  header {
+    position: sticky; top: 0; z-index: 20;
+    background: rgba(15,17,23,0.95); backdrop-filter: blur(8px);
+    border-bottom: 1px solid var(--border); padding: 10px 12px 0;
+  }
+  .top-row { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+  .brand { font-weight: 700; font-size: 17px; display: flex; align-items: center; gap: 6px; }
+  .pill { font-size: 12px; padding: 3px 8px; border-radius: 999px; background: var(--card2); color: var(--muted); }
+  .tabs { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 8px; scrollbar-width: none; }
+  .tabs::-webkit-scrollbar { display: none; }
+  .tab {
+    flex: 0 0 auto; border: 1px solid var(--border); background: var(--card);
+    color: var(--muted); padding: 7px 12px; border-radius: 999px; font-size: 13px; font-weight: 600; cursor: pointer;
+  }
+  .tab.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+  main { padding: 12px; max-width: 900px; margin: 0 auto; }
+  .card {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 12px; padding: 12px; margin-bottom: 12px;
+  }
+  .card h3 { margin: 0 0 8px; font-size: 15px; }
+  .muted { color: var(--muted); font-size: 13px; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .btn {
+    border: none; border-radius: 9px; padding: 9px 13px; font-size: 13px; font-weight: 600;
+    cursor: pointer; background: var(--card2); color: var(--text); border: 1px solid var(--border);
+  }
+  .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn-danger { background: var(--danger); border-color: var(--danger); color: #fff; }
+  .btn-ok { background: var(--ok); border-color: var(--ok); color: #0b1a10; }
+  .btn-sm { padding: 6px 10px; font-size: 12px; }
+  select, input[type="number"] {
+    background: var(--card2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 7px 10px; font-size: 13px;
+  }
+  .bar-bg { height: 8px; background: var(--card2); border-radius: 999px; overflow: hidden; margin: 6px 0; }
+  .bar-fill { height: 100%; background: var(--accent); border-radius: 999px; }
+  .stat-row { display: flex; justify-content: space-between; padding: 6px 0; border-bottom: 1px solid var(--border); font-size: 13px; }
+  .stat-row:last-child { border-bottom: none; }
+
+  /* Visual Grid */
+  .grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); gap: 8px; margin-top: 10px;
+  }
+  .tile {
+    position: relative; background: var(--card2); border: 2px solid transparent;
+    border-radius: 10px; overflow: hidden; cursor: pointer; user-select: none;
+  }
+  .tile.selected { border-color: var(--danger); }
+  .tile .thumb {
+    width: 100%; aspect-ratio: 1/1; object-fit: cover; display: block; background: #10131a;
+  }
+  .tile .file-icon {
+    width: 100%; aspect-ratio: 1/1; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; font-size: 12px; color: var(--muted); padding: 6px; text-align: center;
+  }
+  .tile .ext-badge {
+    font-size: 15px; font-weight: 700; color: var(--accent); margin-bottom: 4px; text-transform: uppercase;
+  }
+  .tile .meta { padding: 5px 6px; font-size: 11px; line-height: 1.25; }
+  .tile .fname { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text); }
+  .tile .fsize { color: var(--muted); }
+  .tile .check {
+    position: absolute; top: 6px; right: 6px; width: 22px; height: 22px; border-radius: 50%;
+    background: rgba(0,0,0,0.65); border: 2px solid #fff; display: flex; align-items: center; justify-content: center;
+    font-size: 13px; font-weight: 700; color: #fff;
+  }
+  .tile.selected .check { background: var(--danger); border-color: var(--danger); }
+  .tile .zoom-btn {
+    position: absolute; top: 6px; left: 6px; background: rgba(0,0,0,0.65); color: #fff;
+    border: none; border-radius: 6px; padding: 2px 6px; font-size: 11px; cursor: pointer;
+  }
+
+  /* List rows */
+  .list-item {
+    display: flex; align-items: center; gap: 10px; padding: 8px; border-radius: 10px;
+    background: var(--card2); border: 2px solid transparent; margin-bottom: 7px; cursor: pointer;
+  }
+  .list-item.selected { border-color: var(--danger); }
+  .list-thumb { width: 52px; height: 52px; border-radius: 8px; object-fit: cover; flex: 0 0 52px; background: #10131a; }
+  .list-icon {
+    width: 52px; height: 52px; border-radius: 8px; flex: 0 0 52px; background: #10131a;
+    display: flex; align-items: center; justify-content: center; font-size: 11px; font-weight: 700; color: var(--accent);
+  }
+  .list-info { flex: 1; min-width: 0; }
+  .list-name { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .list-path { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tag-keep { background: rgba(52,199,123,0.18); color: var(--ok); padding: 2px 6px; border-radius: 6px; font-size: 11px; font-weight: 700; }
+  .tag-dupe { background: rgba(239,83,80,0.18); color: var(--danger); padding: 2px 6px; border-radius: 6px; font-size: 11px; font-weight: 700; }
+
+  /* Floating action bar */
+  .fab-bar {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 30;
+    background: rgba(24,28,37,0.97); border-top: 1px solid var(--border);
+    padding: 10px 14px; display: none; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .fab-bar.show { display: flex; }
+
+  /* Lightbox modal */
+  .modal {
+    position: fixed; inset: 0; z-index: 50; background: rgba(0,0,0,0.9);
+    display: none; flex-direction: column; align-items: center; justify-content: center; padding: 16px;
+  }
+  .modal.show { display: flex; }
+  .modal img, .modal video { max-width: 100%; max-height: 75vh; border-radius: 10px; }
+  .modal-caption { color: #ddd; font-size: 12px; margin-top: 10px; text-align: center; word-break: break-all; }
+
+  .toast {
+    position: fixed; top: 68px; left: 50%; transform: translateX(-50%); z-index: 60;
+    background: #222938; color: #fff; border: 1px solid var(--accent); padding: 9px 14px;
+    border-radius: 10px; font-size: 13px; display: none; box-shadow: 0 6px 24px rgba(0,0,0,0.5);
+  }
+  .loader { text-align: center; padding: 28px; color: var(--muted); font-size: 14px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="top-row">
+    <div class="brand">🧹 hp-clean</div>
+    <div class="pill" id="q-pill">Karantina: ...</div>
+  </div>
+  <div class="tabs">
+    <button class="tab active" data-tab="audit">Ringkasan</button>
+    <button class="tab" data-tab="dupes">Duplikat</button>
+    <button class="tab" data-tab="screenshots">Screenshot</button>
+    <button class="tab" data-tab="large">File Besar</button>
+    <button class="tab" data-tab="junk">Sampah</button>
+    <button class="tab" data-tab="browse">Galeri Folder</button>
+    <button class="tab" data-tab="quarantine">Karantina</button>
+  </div>
+</header>
+
+<main id="app"><div class="loader">Memuat...</div></main>
+
+<div class="fab-bar" id="fab">
+  <div>
+    <div style="font-size:13px;font-weight:700" id="fab-count">0 dipilih</div>
+    <div class="muted" style="font-size:11px" id="fab-size">0 B</div>
+  </div>
+  <div class="row">
+    <button class="btn btn-sm" onclick="clearSelection()">Batal</button>
+    <button class="btn btn-danger btn-sm" onclick="quarantineSelected()">Pindah ke Karantina</button>
+  </div>
+</div>
+
+<div class="modal" id="modal" onclick="closeModal()">
+  <div id="modal-body" onclick="event.stopPropagation()"></div>
+  <div class="modal-caption" id="modal-cap"></div>
+  <button class="btn btn-sm" style="margin-top:12px" onclick="closeModal()">Tutup</button>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const TOKEN = "__CSRF_TOKEN__";
+const IMG_EXTS = new Set([".jpg",".jpeg",".png",".webp",".gif",".bmp",".avif"]);
+const VID_EXTS = new Set([".mp4",".mkv",".mov",".webm",".3gp",".m4v"]);
+
+let currentTab = "audit";
+let selected = new Map(); // path -> {size, category}
+let cache = {};
+let browseState = { folder: "", sort: "newest", mediaOnly: true, offset: 0, items: [], total: 0 };
+
+function fmtSize(b) {
+  const units = ["B","KB","MB","GB","TB"];
+  let v = Number(b || 0), i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return i === 0 ? `${Math.round(v)} B` : `${v.toFixed(1)} ${units[i]}`;
+}
+function fmtAge(mtime) {
+  const d = Math.floor((Date.now()/1000 - mtime) / 86400);
+  if (d <= 0) return "hari ini";
+  if (d < 30) return `${d}h lalu`;
+  if (d < 365) return `${Math.floor(d/30)}bln lalu`;
+  return `${Math.floor(d/365)}thn lalu`;
+}
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+}
+function fileUrl(path) {
+  return `/file?path=${encodeURIComponent(path)}`;
+}
+function showToast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.style.display = "block";
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.style.display = "none", 3000);
+}
+async function api(url, opts={}) {
+  const headers = Object.assign({}, opts.headers || {});
+  if (opts.method === "POST") {
+    headers["Content-Type"] = "application/json";
+    headers["X-Token"] = TOKEN;
+  }
+  const r = await fetch(url, Object.assign({}, opts, { headers }));
+  const data = await r.json();
+  if (!r.ok) throw new Error(data.error || "Terjadi kesalahan");
+  return data;
+}
+
+function updateFab() {
+  const fab = document.getElementById("fab");
+  if (selected.size === 0 || currentTab === "quarantine") {
+    fab.classList.remove("show");
+    return;
+  }
+  let total = 0;
+  for (const v of selected.values()) total += v.size;
+  document.getElementById("fab-count").textContent = `${selected.size} file dipilih`;
+  document.getElementById("fab-size").textContent = `Hemat ${fmtSize(total)}`;
+  fab.classList.add("show");
+}
+
+function toggleSelect(path, size, category, el) {
+  if (selected.has(path)) {
+    selected.delete(path);
+    if (el) el.classList.remove("selected");
+  } else {
+    selected.set(path, { size, category });
+    if (el) el.classList.add("selected");
+  }
+  updateFab();
+}
+
+function clearSelection() {
+  selected.clear();
+  document.querySelectorAll(".selected").forEach(e => e.classList.remove("selected"));
+  updateFab();
+}
+
+async function refreshQuarantineBadge() {
+  try {
+    const q = await api("/api/quarantine");
+    document.getElementById("q-pill").textContent = `Karantina: ${q.count} (${fmtSize(q.total_size)})`;
+  } catch(e) {}
+}
+
+async function quarantineSelected() {
+  if (!selected.size) return;
+  const groups = {};
+  for (const [p, info] of selected.entries()) {
+    const cat = info.category || "manual";
+    (groups[cat] ||= []).push(p);
+  }
+  let movedTotal = 0, bytesTotal = 0;
+  for (const [cat, paths] of Object.entries(groups)) {
+    const res = await api("/api/quarantine/move", {
+      method: "POST",
+      body: JSON.stringify({ paths, category: cat }),
+    });
+    movedTotal += res.moved_count;
+    bytesTotal += res.moved_bytes;
+  }
+  selected.clear();
+  updateFab();
+  cache = {};
+  showToast(`Dipindahkan ${movedTotal} file (${fmtSize(bytesTotal)}) ke _ReviewHapus`);
+  refreshQuarantineBadge();
+  renderTab(currentTab, true);
+}
+
+function openPreview(path, ext, rel, size) {
+  const body = document.getElementById("modal-body");
+  if (IMG_EXTS.has(ext)) {
+    body.innerHTML = `<img src="${fileUrl(path)}" alt="">`;
+  } else if (VID_EXTS.has(ext)) {
+    body.innerHTML = `<video src="${fileUrl(path)}" controls autoplay playsinline></video>`;
+  } else {
+    body.innerHTML = `<div class="card" style="padding:24px;text-align:center">Preview tidak tersedia untuk file <b>${esc(ext || "ini")}</b></div>`;
+  }
+  document.getElementById("modal-cap").textContent = `${rel} • ${fmtSize(size)}`;
+  document.getElementById("modal").classList.add("show");
+}
+function closeModal() {
+  document.getElementById("modal").classList.remove("show");
+  document.getElementById("modal-body").innerHTML = "";
+}
+
+function renderThumbTile(item, category) {
+  const isSel = selected.has(item.path);
+  const isImg = IMG_EXTS.has(item.ext);
+  const isVid = VID_EXTS.has(item.ext);
+  const mediaHtml = isImg
+    ? `<img class="thumb" loading="lazy" src="${fileUrl(item.path)}" alt="">`
+    : `<div class="file-icon"><div class="ext-badge">${isVid ? "▶ VIDEO" : esc(item.ext || "FILE")}</div><div>${fmtSize(item.size)}</div></div>`;
+  return `
+    <div class="tile ${isSel ? "selected" : ""}" data-path="${esc(item.path)}" onclick="onTileClick(this, ${item.size}, '${esc(category)}')">
+      ${mediaHtml}
+      <button class="zoom-btn" onclick="event.stopPropagation(); openPreview(${JSON.stringify(item.path).replace(/"/g,'&quot;')}, '${esc(item.ext)}', ${JSON.stringify(item.rel).replace(/"/g,'&quot;')}, ${item.size})">👁</button>
+      <div class="check">✓</div>
+      <div class="meta">
+        <div class="fname">${esc(item.name)}</div>
+        <div class="fsize">${fmtSize(item.size)} · ${fmtAge(item.mtime)}</div>
+      </div>
+    </div>`;
+}
+function onTileClick(el, size, cat) {
+  toggleSelect(el.dataset.path, size, cat, el);
+}
+
+function renderListItem(item, category, badgeHtml="") {
+  const isSel = selected.has(item.path);
+  const isImg = IMG_EXTS.has(item.ext);
+  const thumb = isImg
+    ? `<img class="list-thumb" loading="lazy" src="${fileUrl(item.path)}" onclick="event.stopPropagation(); openPreview(${JSON.stringify(item.path).replace(/"/g,'&quot;')}, '${esc(item.ext)}', ${JSON.stringify(item.rel).replace(/"/g,'&quot;')}, ${item.size})">`
+    : `<div class="list-icon" onclick="event.stopPropagation(); openPreview(${JSON.stringify(item.path).replace(/"/g,'&quot;')}, '${esc(item.ext)}', ${JSON.stringify(item.rel).replace(/"/g,'&quot;')}, ${item.size})">${esc((item.ext||"FILE").replace(".","").toUpperCase())}</div>`;
+  return `
+    <div class="list-item ${isSel ? "selected" : ""}" data-path="${esc(item.path)}" onclick="onTileClick(this, ${item.size}, '${esc(category)}')">
+      ${thumb}
+      <div class="list-info">
+        <div class="list-name">${badgeHtml} ${esc(item.name)}</div>
+        <div class="list-path">${esc(item.rel)}</div>
+        <div class="muted" style="font-size:11px">${fmtSize(item.size)} · ${fmtAge(item.mtime)}</div>
+      </div>
+    </div>`;
+}
+
+// ---- Tab Renderers ----
+
+async function renderAudit(force=false) {
+  const app = document.getElementById("app");
+  app.innerHTML = `<div class="loader">Memindai penyimpanan HP...</div>`;
+  const data = (!force && cache.audit) ? cache.audit : (cache.audit = await api("/api/audit"));
+  const disk = data.disk;
+  let html = "";
+  if (disk) {
+    html += `<div class="card">
+      <div class="row"><h3>Penyimpanan Internal</h3><button class="btn btn-sm" onclick="renderTab('audit', true)">Refresh</button></div>
+      <div class="bar-bg"><div class="bar-fill" style="width:${disk.used_pct}%"></div></div>
+      <div class="row muted"><span>Terpakai ${fmtSize(disk.used)} (${disk.used_pct}%)</span><span>Sisa ${fmtSize(disk.free)}</span></div>
+    </div>`;
+  }
+  html += `<div class="card"><h3>Total File Terpindai</h3>
+    <div style="font-size:20px;font-weight:700">${fmtSize(data.total_size)}</div>
+    <div class="muted">${data.total_files.toLocaleString("id-ID")} file di folder utama</div>
+  </div>`;
+
+  html += `<div class="card"><h3>Folder Terbesar</h3>`;
+  for (const f of data.top_folders.slice(0, 12)) {
+    html += `<div class="stat-row"><span>📁 ${esc(f.folder)} <span class="muted">(${f.count})</span></span><b>${fmtSize(f.size)}</b></div>`;
+  }
+  html += `</div><div class="card"><h3>Berdasarkan Kategori</h3>`;
+  for (const c of data.categories) {
+    html += `<div class="stat-row"><span>${esc(c.category)} <span class="muted">(${c.count})</span></span><b>${fmtSize(c.size)}</b></div>`;
+  }
+  html += `</div>`;
+  app.innerHTML = html;
+}
+
+async function renderDupes(force=false) {
+  const app = document.getElementById("app");
+  app.innerHTML = `<div class="loader">Mencari file & foto duplikat (3-tahap hash cepat)...</div>`;
+  const data = (!force && cache.dupes) ? cache.dupes : (cache.dupes = await api("/api/dupes"));
+  let html = `<div class="card">
+    <div class="row">
+      <div><h3>Duplikat Ditemukan: ${data.duplicate_count} file</h3>
+      <div class="muted">Bisa hemat <b>${fmtSize(data.reclaimable_bytes)}</b> dari ${data.group_count} grup</div></div>
+      <button class="btn btn-primary btn-sm" onclick="selectAllDupes()">Pilih Semua Duplikat</button>
+    </div>
+  </div>`;
+  if (data.groups.length === 0) {
+    html += `<div class="card muted">Mantap! Tidak ada file duplikat yang ditemukan.</div>`;
+  } else {
+    for (const g of data.groups.slice(0, 80)) {
+      const k = g.keep;
+      const isImg = IMG_EXTS.has(k.ext);
+      html += `<div class="card">
+        <div class="row" style="margin-bottom:8px">
+          <span class="tag-keep">DISIMPAN (ASLI)</span>
+          <span class="muted">${fmtSize(g.size)} × ${g.duplicates.length + 1}</span>
+        </div>
+        <div class="list-item" style="opacity:0.85;cursor:default">
+          ${isImg ? `<img class="list-thumb" loading="lazy" src="${fileUrl(k.path)}" onclick="openPreview(${JSON.stringify(k.path).replace(/"/g,'&quot;')},'${esc(k.ext)}',${JSON.stringify(k.rel).replace(/"/g,'&quot;')},${k.size})">` : `<div class="list-icon">${esc((k.ext||"FILE").replace(".","").toUpperCase())}</div>`}
+          <div class="list-info"><div class="list-name">${esc(k.name)}</div><div class="list-path">${esc(k.rel)}</div></div>
+        </div>
+        ${g.duplicates.map(d => renderListItem(d, "duplikat", '<span class="tag-dupe">DUPLIKAT</span>')).join("")}
+      </div>`;
+    }
+    if (data.groups.length > 80) {
+      html += `<div class="muted" style="text-align:center">Menampilkan 80 grup terbesar. Klik "Pilih Semua Duplikat" untuk memilih seluruh ${data.duplicate_count} duplikat.</div>`;
+    }
+  }
+  app.innerHTML = html;
+}
+function selectAllDupes() {
+  if (!cache.dupes) return;
+  for (const g of cache.dupes.groups) {
+    for (const d of g.duplicates) selected.set(d.path, { size: d.size, category: "duplikat" });
+  }
+  document.querySelectorAll(".list-item[data-path]").forEach(el => {
+    if (selected.has(el.dataset.path)) el.classList.add("selected");
+  });
+  updateFab();
+}
+
+async function renderScreenshots(days=30, force=false) {
+  const app = document.getElementById("app");
+  app.innerHTML = `<div class="loader">Mencari screenshot lama...</div>`;
+  const key = `ss_${days}`;
+  const data = (!force && cache[key]) ? cache[key] : (cache[key] = await api(`/api/screenshots?days=${days}`));
+  window._lastItems = data.items;
+  window._lastCat = "screenshot_lama";
+  let html = `<div class="card">
+    <div class="row">
+      <div><h3>Screenshot > ${days} hari (${data.count})</h3>
+      <div class="muted">Total ${fmtSize(data.total_size)}</div></div>
+      <select onchange="renderScreenshots(Number(this.value), true)">
+        ${[0,7,14,30,60,90,180].map(d => `<option value="${d}" ${d===days?"selected":""}>${d===0?"Semua screenshot":`> ${d} hari`}</option>`).join("")}
+      </select>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <button class="btn btn-primary btn-sm" onclick="selectAllVisible()">Pilih Semua (${Math.min(data.items.length, 120)})</button>
+      <button class="btn btn-sm" onclick="clearSelection()">Batal Pilih</button>
+    </div>
+  </div>`;
+  if (!data.items.length) {
+    html += `<div class="card muted">Tidak ada screenshot yang lebih tua dari ${days} hari.</div>`;
+  } else {
+    html += `<div class="grid">${data.items.slice(0, 120).map(it => renderThumbTile(it, "screenshot_lama")).join("")}</div>`;
+  }
+  app.innerHTML = html;
+}
+
+async function renderLarge(minMb=50, force=false) {
+  const app = document.getElementById("app");
+  app.innerHTML = `<div class="loader">Mencari file besar...</div>`;
+  const key = `large_${minMb}`;
+  const data = (!force && cache[key]) ? cache[key] : (cache[key] = await api(`/api/large?min_mb=${minMb}&limit=100`));
+  let html = `<div class="card">
+    <div class="row">
+      <div><h3>File >= ${minMb} MB (${data.total_count})</h3>
+      <div class="muted">Total ${fmtSize(data.total_size)}</div></div>
+      <select onchange="renderLarge(Number(this.value), true)">
+        ${[10,25,50,100,250,500,1000].map(m => `<option value="${m}" ${m===minMb?"selected":""}>&ge; ${m} MB</option>`).join("")}
+      </select>
+    </div>
+  </div>`;
+  html += data.items.map(it => renderListItem(it, "file_besar")).join("") || `<div class="card muted">Tidak ada file sebesar ini.</div>`;
+  app.innerHTML = html;
+}
+
+async function renderJunk(force=false) {
+  const app = document.getElementById("app");
+  app.innerHTML = `<div class="loader">Mencari file sampah (APK, WA Sent, file kosong, arsip lama)...</div>`;
+  const data = (!force && cache.junk) ? cache.junk : (cache.junk = await api("/api/junk"));
+  const labels = {
+    apk: "Installer APK (.apk/.xapk)",
+    whatsapp_sent: "WhatsApp Sent (Media Terkirim)",
+    old_archives: "Arsip Lama > 60 hari (.zip/.rar/.7z)",
+    temp_files: "File Sementara (.tmp/.log/.bak)",
+    empty_files: "File Kosong (0 Byte)",
+  };
+  let html = `<div class="card"><h3>Total Kandidat Sampah: ${data.total_count} file (${fmtSize(data.total_size)})</h3>
+    <div class="muted">Ketuk "Pilih Kategori" atau pilih item tertentu.</div></div>`;
+  for (const [k, label] of Object.entries(labels)) {
+    const b = data.buckets[k];
+    if (!b || b.count === 0) continue;
+    html += `<div class="card">
+      <div class="row" style="margin-bottom:8px">
+        <div><b>${label}</b><div class="muted">${b.count} file · ${fmtSize(b.size)}</div></div>
+        <button class="btn btn-primary btn-sm" onclick="selectJunkBucket('${k}')">Pilih Semua</button>
+      </div>
+      ${b.items.slice(0, 20).map(it => renderListItem(it, `sampah_${k}`)).join("")}
+      ${b.count > 20 ? `<div class="muted" style="font-size:12px">+ ${b.count - 20} file lainnya (ikut terpilih jika klik Pilih Semua)</div>` : ""}
+    </div>`;
+  }
+  app.innerHTML = html;
+}
+function selectJunkBucket(k) {
+  const b = cache.junk?.buckets?.[k];
+  if (!b) return;
+  for (const it of b.items) selected.set(it.path, { size: it.size, category: `sampah_${k}` });
+  document.querySelectorAll(".list-item[data-path]").forEach(el => {
+    if (selected.has(el.dataset.path)) el.classList.add("selected");
+  });
+  updateFab();
+}
+
+async function renderBrowse(reset=false) {
+  const app = document.getElementById("app");
+  if (!cache.folders) cache.folders = await api("/api/folders");
+  if (!browseState.folder && cache.folders.length) browseState.folder = cache.folders[0].rel;
+  if (reset) { browseState.offset = 0; browseState.items = []; }
+
+  app.innerHTML = `<div class="loader">Memuat isi folder...</div>`;
+  const res = await api(`/api/browse?folder=${encodeURIComponent(browseState.folder)}&sort=${browseState.sort}&media_only=${browseState.mediaOnly?1:0}&offset=${browseState.offset}&limit=60`);
+  browseState.items = reset ? res.items : browseState.items.concat(res.items);
+  browseState.total = res.total_count;
+  window._lastItems = browseState.items;
+  window._lastCat = "galeri";
+
+  let html = `<div class="card">
+    <div class="row" style="margin-bottom:8px">
+      <select style="flex:1;min-width:160px" onchange="browseState.folder=this.value; renderBrowse(true)">
+        ${cache.folders.map(f => `<option value="${esc(f.rel)}" ${f.rel===browseState.folder?"selected":""}>📁 ${esc(f.label)}</option>`).join("")}
+      </select>
+      <select onchange="browseState.sort=this.value; renderBrowse(true)">
+        <option value="newest" ${browseState.sort==="newest"?"selected":""}>Terbaru</option>
+        <option value="oldest" ${browseState.sort==="oldest"?"selected":""}>Terlama</option>
+        <option value="largest" ${browseState.sort==="largest"?"selected":""}>Terbesar</option>
+      </select>
+    </div>
+    <div class="row">
+      <label class="muted" style="display:flex;align-items:center;gap:6px">
+        <input type="checkbox" ${browseState.mediaOnly?"checked":""} onchange="browseState.mediaOnly=this.checked; renderBrowse(true)"> Foto & Video saja
+      </label>
+      <div class="row">
+        <button class="btn btn-primary btn-sm" onclick="selectAllVisible()">Pilih Yang Tampil</button>
+      </div>
+    </div>
+    <div class="muted" style="margin-top:6px">${res.total_count} file · Total ${fmtSize(res.total_size)}</div>
+  </div>`;
+
+  if (!browseState.items.length) {
+    html += `<div class="card muted">Folder ini kosong.</div>`;
+  } else {
+    html += `<div class="grid">${browseState.items.map(it => renderThumbTile(it, "galeri")).join("")}</div>`;
+    if (browseState.items.length < browseState.total) {
+      html += `<div style="text-align:center;margin-top:14px">
+        <button class="btn btn-primary" onclick="browseState.offset+=60; renderBrowse(false)">Muat Lebih Banyak (${browseState.items.length}/${browseState.total})</button>
+      </div>`;
+    }
+  }
+  app.innerHTML = html;
+}
+
+function selectAllVisible() {
+  const items = (window._lastItems || []).slice(0, 120);
+  const cat = window._lastCat || "manual";
+  for (const it of items) selected.set(it.path, { size: it.size, category: cat });
+  document.querySelectorAll(".tile[data-path]").forEach(el => {
+    if (selected.has(el.dataset.path)) el.classList.add("selected");
+  });
+  updateFab();
+}
+
+async function renderQuarantine() {
+  const app = document.getElementById("app");
+  app.innerHTML = `<div class="loader">Memuat karantina...</div>`;
+  const data = await api("/api/quarantine");
+  let html = `<div class="card">
+    <h3>Folder Karantina: /storage/emulated/0/_ReviewHapus</h3>
+    <div class="muted">${data.count} file · Total ruang siap dibebaskan: <b>${fmtSize(data.total_size)}</b></div>
+    <div class="row" style="margin-top:10px">
+      <button class="btn btn-ok btn-sm" ${data.count?"":"disabled"} onclick="restoreAllQ()">↩ Pulihkan Semua</button>
+      <button class="btn btn-danger btn-sm" ${data.count?"":"disabled"} onclick="emptyAllQ()">🗑 Hapus Permanen Semua</button>
+    </div>
+  </div>`;
+
+  if (!data.items.length) {
+    html += `<div class="card muted">Karantina masih kosong. File yang kamu pilih dari tab lain akan masuk ke sini dulu agar aman.</div>`;
+  } else {
+    for (const it of data.items.slice().reverse().slice(0, 150)) {
+      const ext = ("." + (it.quarantine_path.split(".").pop() || "")).toLowerCase();
+      const isImg = IMG_EXTS.has(ext);
+      html += `<div class="list-item" style="cursor:default">
+        ${isImg ? `<img class="list-thumb" loading="lazy" src="${fileUrl(it.quarantine_path)}" onclick="openPreview(${JSON.stringify(it.quarantine_path).replace(/"/g,'&quot;')},'${esc(ext)}',${JSON.stringify(it.original_rel).replace(/"/g,'&quot;')},${it.size})">` : `<div class="list-icon">${esc(ext.replace(".","").toUpperCase())}</div>`}
+        <div class="list-info">
+          <div class="list-name">${esc(it.original_rel.split("/").pop())}</div>
+          <div class="list-path">Asal: ${esc(it.original_rel)}</div>
+          <div class="muted" style="font-size:11px">${fmtSize(it.size)} · kategori: ${esc(it.category)}</div>
+        </div>
+        <button class="btn btn-sm" onclick="restoreOne('${it.id}')">Pulihkan</button>
+      </div>`;
+    }
+  }
+  app.innerHTML = html;
+}
+async function restoreOne(id) {
+  await api("/api/quarantine/restore", { method: "POST", body: JSON.stringify({ ids: [id] }) });
+  showToast("File dikembalikan ke lokasi semula");
+  cache = {};
+  refreshQuarantineBadge();
+  renderQuarantine();
+}
+async function restoreAllQ() {
+  if (!confirm("Kembalikan semua file di karantina ke lokasi asalnya?")) return;
+  const r = await api("/api/quarantine/restore", { method: "POST", body: JSON.stringify({ all: true }) });
+  showToast(`Dipulihkan ${r.restored_count} file`);
+  cache = {};
+  refreshQuarantineBadge();
+  renderQuarantine();
+}
+async function emptyAllQ() {
+  if (!confirm("YAKIN hapus permanen semua file di karantina? Ini tidak bisa dibatalkan!")) return;
+  const r = await api("/api/quarantine/empty", { method: "POST", body: JSON.stringify({ all: true }) });
+  showToast(`Dihapus permanen ${r.deleted_count} file (bebas ${fmtSize(r.deleted_bytes)})`);
+  cache = {};
+  refreshQuarantineBadge();
+  renderQuarantine();
+}
+
+function renderTab(tab, force=false) {
+  currentTab = tab;
+  document.querySelectorAll(".tab").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
+  updateFab();
+  if (tab === "audit") renderAudit(force);
+  else if (tab === "dupes") renderDupes(force);
+  else if (tab === "screenshots") renderScreenshots(30, force);
+  else if (tab === "large") renderLarge(50, force);
+  else if (tab === "junk") renderJunk(force);
+  else if (tab === "browse") renderBrowse(true);
+  else if (tab === "quarantine") renderQuarantine();
+}
+
+document.querySelectorAll(".tab").forEach(b => b.addEventListener("click", () => renderTab(b.dataset.tab)));
+refreshQuarantineBadge();
+renderTab("audit");
+</script>
+</body>
+</html>
+"""
+
+
+class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def make_web_handler(csrf_token: str):
+    html_bytes = WEB_HTML.replace("__CSRF_TOKEN__", csrf_token).encode("utf-8")
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            pass  # keep terminal clean
+
+        def _send_json(self, obj: Any, status: int = 200) -> None:
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _read_json_body(self) -> Dict[str, Any]:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            return json.loads(raw.decode("utf-8"))
+
+        def do_GET(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+
+            try:
+                if parsed.path == "/":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(html_bytes)))
+                    self.end_headers()
+                    self.wfile.write(html_bytes)
+                    return
+
+                if parsed.path == "/file":
+                    raw_path = qs.get("path", [""])[0]
+                    p = pathlib.Path(raw_path).resolve()
+                    if not is_within_storage(p) or not p.exists() or not p.is_file():
+                        self.send_error(404)
+                        return
+                    ctype, _ = mimetypes.guess_type(str(p))
+                    ctype = ctype or "application/octet-stream"
+                    file_size = p.stat().st_size
+                    range_header = self.headers.get("Range")
+                    if range_header and range_header.startswith("bytes="):
+                        rng = range_header.replace("bytes=", "").split(",")[0]
+                        start_s, _, end_s = rng.partition("-")
+                        start = int(start_s) if start_s else 0
+                        end = int(end_s) if end_s else file_size - 1
+                        end = min(end, file_size - 1)
+                        if start > end or start >= file_size:
+                            self.send_error(416)
+                            return
+                        length = end - start + 1
+                        self.send_response(206)
+                        self.send_header("Content-Type", ctype)
+                        self.send_header("Accept-Ranges", "bytes")
+                        self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+                        self.send_header("Content-Length", str(length))
+                        self.send_header("Cache-Control", "private, max-age=300")
+                        self.end_headers()
+                        with p.open("rb") as f:
+                            f.seek(start)
+                            remaining = length
+                            while remaining > 0:
+                                chunk = f.read(min(65536, remaining))
+                                if not chunk:
+                                    break
+                                self.wfile.write(chunk)
+                                remaining -= len(chunk)
+                    else:
+                        self.send_response(200)
+                        self.send_header("Content-Type", ctype)
+                        self.send_header("Accept-Ranges", "bytes")
+                        self.send_header("Content-Length", str(file_size))
+                        self.send_header("Cache-Control", "private, max-age=300")
+                        self.end_headers()
+                        with p.open("rb") as f:
+                            shutil.copyfileobj(f, self.wfile, length=65536)
+                    return
+
+                if parsed.path == "/api/audit":
+                    self._send_json(scan_audit())
+                elif parsed.path == "/api/dupes":
+                    self._send_json(scan_duplicates())
+                elif parsed.path == "/api/screenshots":
+                    days = int(qs.get("days", ["30"])[0])
+                    self._send_json(scan_screenshots(days=days))
+                elif parsed.path == "/api/large":
+                    min_mb = float(qs.get("min_mb", ["50"])[0])
+                    limit = int(qs.get("limit", ["100"])[0])
+                    self._send_json(scan_large_files(min_mb=min_mb, limit=limit))
+                elif parsed.path == "/api/junk":
+                    self._send_json(scan_junk())
+                elif parsed.path == "/api/folders":
+                    self._send_json(list_browse_folders())
+                elif parsed.path == "/api/browse":
+                    folder = qs.get("folder", ["DCIM/Camera"])[0]
+                    sort_by = qs.get("sort", ["newest"])[0]
+                    media_only = qs.get("media_only", ["1"])[0] == "1"
+                    offset = int(qs.get("offset", ["0"])[0])
+                    limit = int(qs.get("limit", ["60"])[0])
+                    self._send_json(browse_folder_files(folder, sort_by, media_only, offset, limit))
+                elif parsed.path == "/api/quarantine":
+                    items = list_quarantine()
+                    self._send_json({
+                        "count": len(items),
+                        "total_size": sum(i.get("size", 0) for i in items),
+                        "items": items,
+                    })
+                else:
+                    self._send_json({"error": "Not found"}, 404)
+            except BrokenPipeError:
+                pass
+            except Exception as e:
+                self._send_json({"error": str(e)}, 500)
+
+        def do_POST(self) -> None:
+            if self.headers.get("X-Token") != csrf_token:
+                self._send_json({"error": "Invalid token"}, 403)
+                return
+            parsed = urllib.parse.urlparse(self.path)
+            try:
+                body = self._read_json_body()
+                if parsed.path == "/api/quarantine/move":
+                    res = quarantine_files(body.get("paths", []), body.get("category", "manual"))
+                    self._send_json(res)
+                elif parsed.path == "/api/quarantine/restore":
+                    res = restore_quarantine(
+                        item_ids=body.get("ids"),
+                        category=body.get("category"),
+                        restore_all=bool(body.get("all")),
+                    )
+                    self._send_json(res)
+                elif parsed.path == "/api/quarantine/empty":
+                    res = empty_quarantine(
+                        item_ids=body.get("ids"),
+                        category=body.get("category"),
+                        delete_all=bool(body.get("all")),
+                    )
+                    self._send_json(res)
+                else:
+                    self._send_json({"error": "Not found"}, 404)
+            except Exception as e:
+                self._send_json({"error": str(e)}, 500)
+
+    return Handler
+
+
+def pick_free_port(preferred: int) -> int:
+    for port in range(preferred, preferred + 20):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind(("127.0.0.1", port))
+                return port
+            except OSError:
+                continue
+    return preferred
+
+
+def cmd_web(port: int = 8765, open_browser: bool = False) -> None:
+    actual_port = pick_free_port(port)
+    token = secrets.token_hex(16)
+    server = ThreadingHTTPServer(("127.0.0.1", actual_port), make_web_handler(token))
+    url = f"http://127.0.0.1:{actual_port}"
+    print(f"\n{C.BOLD}{C.CYAN}🧹 hp-clean Web Gallery aktif!{C.RESET}")
+    print(f"Buka di browser HP lu: {C.BOLD}{C.GREEN}{url}{C.RESET}")
+    print(f"{C.DIM}(Hanya bisa diakses dari HP ini / localhost. Tekan Ctrl+C untuk berhenti.){C.RESET}\n")
+
+    if open_browser and shutil.which("termux-open-url"):
+        try:
+            subprocess.Popen(["termux-open-url", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
+
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print(f"\n{C.YELLOW}Server dihentikan.{C.RESET}")
+    finally:
+        server.server_close()
+
+
+# -------------------- CLI Output & Interactive Helpers --------------------
+
+def parse_index_selection(text: str, max_n: int) -> List[int]:
+    """Parse 'all', '1,3,5-8' into 0-based indices."""
+    t = text.strip().lower()
+    if not t or t in ("n", "no", "batal", "0"):
+        return []
+    if t in ("all", "semua", "a"):
+        return list(range(max_n))
+    out = set()
+    for part in t.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            a_s, _, b_s = part.partition("-")
+            if a_s.isdigit() and b_s.isdigit():
+                a, b = int(a_s), int(b_s)
+                for idx in range(min(a, b), max(a, b) + 1):
+                    if 1 <= idx <= max_n:
+                        out.add(idx - 1)
+        elif part.isdigit():
+            idx = int(part)
+            if 1 <= idx <= max_n:
+                out.add(idx - 1)
+    return sorted(out)
+
+
+def cmd_audit(custom_path: Optional[str] = None) -> None:
+    print(f"{C.CYAN}Memindai penyimpanan HP...{C.RESET}")
+    data = scan_audit(custom_path)
+    disk = data["disk"]
+    print(f"\n{C.BOLD}=== RINGKASAN PENYIMPANAN HP ==={C.RESET}")
+    if disk:
+        print(
+            f"Memori Internal: {C.BOLD}{fmt_size(disk['used'])}{C.RESET} / {fmt_size(disk['total'])} "
+            f"({disk['used_pct']}%) | Sisa: {C.GREEN}{fmt_size(disk['free'])}{C.RESET}"
+        )
+    print(f"Total Terpindai: {C.BOLD}{fmt_size(data['total_size'])}{C.RESET} ({data['total_files']:,} file)")
+
+    print(f"\n{C.BOLD}Folder Terbesar:{C.RESET}")
+    for i, f in enumerate(data["top_folders"][:12], 1):
+        print(f"  {i:2d}. {fmt_size(f['size']):>9}  ({f['count']:>5} file)  {f['folder']}")
+
+    print(f"\n{C.BOLD}Per Kategori:{C.RESET}")
+    for c in data["categories"]:
+        print(f"  - {c['category']:<12} {fmt_size(c['size']):>9}  ({c['count']:,} file)")
+
+    q_items = list_quarantine()
+    if q_items:
+        q_size = sum(x.get("size", 0) for x in q_items)
+        print(f"\n{C.YELLOW}Karantina (_ReviewHapus): {len(q_items)} file ({fmt_size(q_size)}){C.RESET}")
+
+
+def cmd_dupes(
+    custom_path: Optional[str] = None,
+    do_quarantine: bool = False,
+    assume_yes: bool = False,
+    only_media: bool = False,
+) -> None:
+    print(f"{C.CYAN}Mencari file duplikat (3-tahap hash cepat)...{C.RESET}")
+    data = scan_duplicates(custom_path=custom_path, only_media=only_media)
+    print(f"\n{C.BOLD}=== FILE DUPLIKAT ==={C.RESET}")
+    print(
+        f"Terpindai: {data['scanned_files']:,} file | "
+        f"Grup duplikat: {C.BOLD}{data['group_count']}{C.RESET} | "
+        f"File duplikat: {C.YELLOW}{data['duplicate_count']}{C.RESET} | "
+        f"Potensi hemat: {C.GREEN}{fmt_size(data['reclaimable_bytes'])}{C.RESET}"
+    )
+
+    if data["duplicate_count"] == 0:
+        print(f"{C.GREEN}Tidak ada duplikat ditemukan!{C.RESET}")
+        return
+
+    for i, g in enumerate(data["groups"][:15], 1):
+        print(f"\n  [{i}] {fmt_size(g['size'])} × {len(g['duplicates']) + 1} (hemat {fmt_size(g['wasted_bytes'])})")
+        print(f"      {C.GREEN}SIMPAN :{C.RESET} {g['keep']['rel']}")
+        for d in g["duplicates"]:
+            print(f"      {C.RED}DUPE   :{C.RESET} {d['rel']}")
+    if len(data["groups"]) > 15:
+        print(f"\n  {C.DIM}... dan {len(data['groups']) - 15} grup duplikat lainnya.{C.RESET}")
+
+    dupe_paths = [d["path"] for g in data["groups"] for d in g["duplicates"]]
+    if do_quarantine:
+        if not assume_yes:
+            ans = input(f"\nPindahkan {len(dupe_paths)} duplikat ({fmt_size(data['reclaimable_bytes'])}) ke _ReviewHapus? [y/N]: ")
+            if ans.strip().lower() not in ("y", "ya", "yes"):
+                print("Dibatalkan.")
+                return
+        res = quarantine_files(dupe_paths, category="duplikat")
+        print(f"{C.GREEN}Berhasil dipindah ke _ReviewHapus/duplikat: {res['moved_count']} file ({fmt_size(res['moved_bytes'])}){C.RESET}")
+    else:
+        print(f"\n{C.DIM}Tips: jalankan 'hp-clean dupes --quarantine' untuk memindahkan semua duplikat ke _ReviewHapus, atau 'hp-clean web' untuk lihat preview fotonya.{C.RESET}")
+
+
+def cmd_screenshots(
+    days: int = 30,
+    custom_path: Optional[str] = None,
+    do_quarantine: bool = False,
+    assume_yes: bool = False,
+) -> None:
+    print(f"{C.CYAN}Mencari screenshot lebih tua dari {days} hari...{C.RESET}")
+    data = scan_screenshots(days=days, custom_path=custom_path)
+    print(f"\n{C.BOLD}=== SCREENSHOT LAMA (> {days} HARI) ==={C.RESET}")
+    print(f"Ditemukan: {C.YELLOW}{data['count']} file{C.RESET} | Total: {C.GREEN}{fmt_size(data['total_size'])}{C.RESET}")
+
+    if data["count"] == 0:
+        return
+
+    for i, it in enumerate(data["items"][:15], 1):
+        print(f"  {i:2d}. {fmt_size(it['size']):>8}  {fmt_age(it['mtime']):<12}  {it['rel']}")
+    if data["count"] > 15:
+        print(f"  {C.DIM}... dan {data['count'] - 15} screenshot lainnya.{C.RESET}")
+
+    if do_quarantine:
+        if not assume_yes:
+            ans = input(f"\nPindahkan {data['count']} screenshot ke _ReviewHapus? [y/N]: ")
+            if ans.strip().lower() not in ("y", "ya", "yes"):
+                print("Dibatalkan.")
+                return
+        res = quarantine_files([it["path"] for it in data["items"]], category="screenshot_lama")
+        print(f"{C.GREEN}Berhasil dipindah: {res['moved_count']} file ({fmt_size(res['moved_bytes'])}){C.RESET}")
+    else:
+        print(f"\n{C.DIM}Tips: pakai 'hp-clean screenshots --days {days} --quarantine' atau 'hp-clean web' untuk review visual.{C.RESET}")
+
+
+def cmd_large(
+    min_mb: float = 50.0,
+    limit: int = 30,
+    custom_path: Optional[str] = None,
+    interactive: bool = False,
+) -> None:
+    print(f"{C.CYAN}Mencari file >= {min_mb:g} MB...{C.RESET}")
+    data = scan_large_files(min_mb=min_mb, limit=limit, custom_path=custom_path)
+    print(f"\n{C.BOLD}=== FILE BESAR (>= {min_mb:g} MB) ==={C.RESET}")
+    print(f"Total ditemukan: {data['total_count']} file ({fmt_size(data['total_size'])})")
+
+    items = data["items"]
+    if not items:
+        return
+
+    for i, it in enumerate(items, 1):
+        print(f"  {i:2d}. {fmt_size(it['size']):>9}  {fmt_age(it['mtime']):<11}  {it['rel']}")
+
+    if interactive:
+        sel = input("\nMasukkan nomor untuk pindah ke karantina (mis: 1,3,5-7 / all / Enter batal): ")
+        idxs = parse_index_selection(sel, len(items))
+        if idxs:
+            chosen = [items[i]["path"] for i in idxs]
+            res = quarantine_files(chosen, category="file_besar")
+            print(f"{C.GREEN}Dipindah ke karantina: {res['moved_count']} file ({fmt_size(res['moved_bytes'])}){C.RESET}")
+
+
+def cmd_junk(custom_path: Optional[str] = None, do_quarantine: bool = False, assume_yes: bool = False) -> None:
+    print(f"{C.CYAN}Mencari kandidat file sampah...{C.RESET}")
+    data = scan_junk(custom_path=custom_path)
+    labels = [
+        ("apk", "Installer APK (.apk/.xapk)"),
+        ("whatsapp_sent", "WhatsApp Sent (Media Terkirim)"),
+        ("old_archives", "Arsip Lama > 60 hari (.zip/.rar/.7z)"),
+        ("temp_files", "File Sementara (.tmp/.log/.bak)"),
+        ("empty_files", "File Kosong (0 Byte)"),
+    ]
+    print(f"\n{C.BOLD}=== KANDIDAT FILE SAMPAH ==={C.RESET}")
+    print(f"Total: {C.YELLOW}{data['total_count']} file{C.RESET} ({C.GREEN}{fmt_size(data['total_size'])}{C.RESET})\n")
+
+    active_keys = []
+    for idx, (k, label) in enumerate(labels, 1):
+        b = data["buckets"][k]
+        if b["count"] == 0:
+            continue
+        active_keys.append((k, label, b))
+        print(f"  {len(active_keys)}. {label:<38} {b['count']:>5} file  {fmt_size(b['size']):>9}")
+        for sample in b["items"][:3]:
+            print(f"     {C.DIM}- {fmt_size(sample['size']):>8}  {sample['rel']}{C.RESET}")
+
+    if not active_keys:
+        print(f"{C.GREEN}Bersih! Tidak ada kandidat sampah.{C.RESET}")
+        return
+
+    if do_quarantine:
+        if assume_yes:
+            idxs = list(range(len(active_keys)))
+        else:
+            sel = input("\nPilih nomor kategori yang mau dipindah ke karantina (mis: 1,2 / all / Enter batal): ")
+            idxs = parse_index_selection(sel, len(active_keys))
+        for i in idxs:
+            k, label, b = active_keys[i]
+            res = quarantine_files([x["path"] for x in b["items"]], category=f"sampah_{k}")
+            print(f"{C.GREEN}[{label}] Dipindah {res['moved_count']} file ({fmt_size(res['moved_bytes'])}){C.RESET}")
+    else:
+        print(f"\n{C.DIM}Tips: pakai 'hp-clean junk --quarantine' untuk memilih kategori yang mau dikarantina.{C.RESET}")
+
+
+def cmd_quarantine_status() -> None:
+    items = list_quarantine()
+    total = sum(i.get("size", 0) for i in items)
+    print(f"\n{C.BOLD}=== KARANTINA ({QUARANTINE_DIR}) ==={C.RESET}")
+    if not items:
+        print("Karantina kosong.")
+        return
+    by_cat: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
+    for it in items:
+        by_cat[it.get("category", "manual")].append(it)
+    print(f"Total: {C.YELLOW}{len(items)} file{C.RESET} ({C.GREEN}{fmt_size(total)}{C.RESET})")
+    for cat, lst in sorted(by_cat.items()):
+        print(f"  - {cat:<18} {len(lst):>5} file  {fmt_size(sum(x.get('size',0) for x in lst)):>9}")
+    print(f"\n{C.DIM}Perintah: 'hp-clean restore --all' (balikin) atau 'hp-clean empty' (hapus permanen).{C.RESET}")
+
+
+def cmd_restore(category: Optional[str] = None, restore_all: bool = False) -> None:
+    if not restore_all and not category:
+        cmd_quarantine_status()
+        ans = input("\nPulihkan semua file dari karantina? [y/N]: ")
+        if ans.strip().lower() not in ("y", "ya", "yes"):
+            print("Dibatalkan.")
+            return
+        restore_all = True
+    res = restore_quarantine(category=category, restore_all=restore_all)
+    print(f"{C.GREEN}Dipulihkan: {res['restored_count']} file ({fmt_size(res['restored_bytes'])}){C.RESET}")
+    if res["errors"]:
+        print(f"{C.RED}Gagal: {len(res['errors'])} file{C.RESET}")
+
+
+def cmd_empty(category: Optional[str] = None) -> None:
+    items = list_quarantine()
+    if category:
+        items = [i for i in items if i.get("category") == category]
+    if not items:
+        print("Tidak ada file di karantina untuk dihapus.")
+        return
+    total = sum(i.get("size", 0) for i in items)
+    print(f"{C.RED}{C.BOLD}PERINGATAN:{C.RESET} Akan menghapus PERMANEN {len(items)} file ({fmt_size(total)}) dari _ReviewHapus.")
+    confirm = input("Ketik 'HAPUS' (huruf besar) untuk konfirmasi: ").strip()
+    if confirm != "HAPUS":
+        print("Dibatalkan. File tetap aman di karantina.")
+        return
+    res = empty_quarantine(category=category, delete_all=(category is None))
+    print(f"{C.GREEN}Selesai! Dihapus permanen {res['deleted_count']} file, ruang bebas {fmt_size(res['deleted_bytes'])}.{C.RESET}")
+
+
+def interactive_menu() -> None:
+    while True:
+        q_items = list_quarantine()
+        q_sz = sum(x.get("size", 0) for x in q_items)
+        print(f"\n{C.BOLD}{C.CYAN}=== hp-clean — Otomasi Bersih-Bersih HP ==={C.RESET}")
+        print(f"{C.DIM}Karantina (_ReviewHapus): {len(q_items)} file ({fmt_size(q_sz)}){C.RESET}\n")
+        print("  1. 🌐 Buka Galeri Web di Browser HP (Paling Enak buat Foto/Video!)")
+        print("  2. 📊 Audit Penyimpanan (Lihat folder paling boros)")
+        print("  3. 👯 Cari & Karantina File/Foto Duplikat")
+        print("  4. 📱 Cari & Karantina Screenshot Lama")
+        print("  5. 📦 Cari & Pilih File Besar (>= 50 MB)")
+        print("  6. 🗑  Cari Sampah (APK, WhatsApp Sent, Arsip lama, 0-byte)")
+        print("  7. 🛡  Kelola Karantina (Lihat / Pulihkan / Hapus Permanen)")
+        print("  0. Keluar")
+
+        try:
+            choice = input("\nPilih menu [0-7]: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return
+
+        if choice == "0" or choice.lower() in ("q", "exit"):
+            return
+        elif choice == "1":
+            cmd_web(port=8765, open_browser=True)
+        elif choice == "2":
+            cmd_audit()
+        elif choice == "3":
+            cmd_dupes(do_quarantine=True)
+        elif choice == "4":
+            days_s = input("Minimal umur screenshot dalam hari [default 30]: ").strip()
+            days = int(days_s) if days_s.isdigit() else 30
+            cmd_screenshots(days=days, do_quarantine=True)
+        elif choice == "5":
+            mb_s = input("Minimal ukuran file dalam MB [default 50]: ").strip()
+            min_mb = float(mb_s) if mb_s.replace(".", "", 1).isdigit() else 50.0
+            cmd_large(min_mb=min_mb, interactive=True)
+        elif choice == "6":
+            cmd_junk(do_quarantine=True)
+        elif choice == "7":
+            cmd_quarantine_status()
+            sub = input("\n[r] Pulihkan semua  |  [h] Hapus permanen  |  [Enter] Kembali: ").strip().lower()
+            if sub == "r":
+                cmd_restore(restore_all=True)
+            elif sub == "h":
+                cmd_empty()
+        else:
+            print("Pilihan tidak valid.")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="hp-clean",
+        description="Otomasi bersih-bersih file & foto HP Android (Termux) dengan karantina aman & Web Gallery.",
+    )
+    sub = p.add_subparsers(dest="cmd")
+
+    pa = sub.add_parser("audit", help="Audit folder & kategori penyimpanan")
+    pa.add_argument("--path", help="Scan folder tertentu saja")
+
+    pd = sub.add_parser("dupes", help="Cari file & foto duplikat")
+    pd.add_argument("--path", help="Scan folder tertentu saja")
+    pd.add_argument("--media", action="store_true", help="Hanya foto & video")
+    pd.add_argument("--quarantine", action="store_true", help="Pindahkan duplikat ke _ReviewHapus")
+    pd.add_argument("--yes", action="store_true", help="Tanpa konfirmasi")
+
+    ps = sub.add_parser("screenshots", help="Cari screenshot lama")
+    ps.add_argument("--days", type=int, default=30, help="Umur minimal hari (default: 30)")
+    ps.add_argument("--path", help="Scan folder tertentu saja")
+    ps.add_argument("--quarantine", action="store_true", help="Pindahkan ke _ReviewHapus")
+    ps.add_argument("--yes", action="store_true", help="Tanpa konfirmasi")
+
+    pl = sub.add_parser("large", help="Cari file berukuran besar")
+    pl.add_argument("--min-mb", type=float, default=50.0, help="Ukuran minimal MB (default: 50)")
+    pl.add_argument("--limit", type=int, default=30, help="Jumlah maksimal ditampilkan")
+    pl.add_argument("--path", help="Scan folder tertentu saja")
+    pl.add_argument("-i", "--interactive", action="store_true", help="Pilih nomor untuk karantina")
+
+    pj = sub.add_parser("junk", help="Cari file sampah (APK, WA Sent, arsip lama, 0-byte)")
+    pj.add_argument("--path", help="Scan folder tertentu saja")
+    pj.add_argument("--quarantine", action="store_true", help="Pilih kategori untuk karantina")
+    pj.add_argument("--yes", action="store_true", help="Karantina semua kategori tanpa tanya")
+
+    pw = sub.add_parser("web", help="Buka tampilan Web Gallery lokal di browser HP")
+    pw.add_argument("--port", type=int, default=8765, help="Port lokal (default: 8765)")
+    pw.add_argument("--open", action="store_true", help="Otomatis buka di browser HP")
+
+    sub.add_parser("quarantine", help="Lihat isi folder karantina _ReviewHapus")
+
+    pr = sub.add_parser("restore", help="Kembalikan file dari karantina ke lokasi semula")
+    pr.add_argument("--all", action="store_true", help="Pulihkan semua")
+    pr.add_argument("--category", help="Pulihkan kategori tertentu saja")
+
+    pe = sub.add_parser("empty", help="Hapus permanen isi karantina (dengan konfirmasi)")
+    pe.add_argument("--category", help="Hapus kategori tertentu saja")
+
+    return p
+
+
+def main() -> None:
+    parser = build_parser()
+    args = parser.parse_args()
+
+    if not args.cmd:
+        interactive_menu()
+        return
+
+    try:
+        if args.cmd == "audit":
+            cmd_audit(custom_path=args.path)
+        elif args.cmd == "dupes":
+            cmd_dupes(
+                custom_path=args.path,
+                do_quarantine=args.quarantine,
+                assume_yes=args.yes,
+                only_media=args.media,
+            )
+        elif args.cmd == "screenshots":
+            cmd_screenshots(
+                days=args.days,
+                custom_path=args.path,
+                do_quarantine=args.quarantine,
+                assume_yes=args.yes,
+            )
+        elif args.cmd == "large":
+            cmd_large(
+                min_mb=args.min_mb,
+                limit=args.limit,
+                custom_path=args.path,
+                interactive=args.interactive,
+            )
+        elif args.cmd == "junk":
+            cmd_junk(custom_path=args.path, do_quarantine=args.quarantine, assume_yes=args.yes)
+        elif args.cmd == "web":
+            cmd_web(port=args.port, open_browser=args.open)
+        elif args.cmd == "quarantine":
+            cmd_quarantine_status()
+        elif args.cmd == "restore":
+            cmd_restore(category=args.category, restore_all=args.all)
+        elif args.cmd == "empty":
+            cmd_empty(category=args.category)
+    except FileNotFoundError as e:
+        print(f"{C.RED}Error: {e}{C.RESET}", file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print("\nDihentikan.")
+
+
+if __name__ == "__main__":
+    main()
