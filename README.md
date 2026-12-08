@@ -6,7 +6,7 @@
 
 *Safe Android storage cleaner & visual photo/video organizer for Termux (pure Python stdlib, quarantine-first with 100% restore).*
 
-[![Version](https://img.shields.io/badge/version-v1.3.0-4f8cff?style=flat-square)](https://github.com/Rvaldi21/hp-clean/releases)
+[![Version](https://img.shields.io/badge/version-v1.3.1-4f8cff?style=flat-square)](https://github.com/Rvaldi21/hp-clean/releases)
 [![Python](https://img.shields.io/badge/Python-3.8%2B-3776ab?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![Dependencies](https://img.shields.io/badge/dependencies-zero-34c77b?style=flat-square)](#kenapa-pakai-hp-clean)
 [![Platform](https://img.shields.io/badge/platform-Android%20%2F%20Termux-2ea44f?style=flat-square&logo=android&logoColor=white)](https://termux.dev/)
@@ -33,7 +33,7 @@ Capek harus pilih foto, screenshot, atau file sampah satu per satu di HP, tapi t
 - **📲 Pengelola Aplikasi Terpasang & 1-Tap Uninstall**: Membaca semua aplikasi terpasang di HP tanpa root (`cmd package`), menampilkan **total ukuran APK + lib**, menandai aplikasi yang **lama tidak update / jarang dipakai** (otomatis baca riwayat terakhir dibuka jika Shizuku/ADB aktif), serta tombol **Info/Cache** & **Uninstall** langsung lewat dialog resmi Android.
 - **✨ Deteksi Foto Mirip (dHash) & Foto Blur / Gelap**: Di tab **Mirip & Blur**, browser HP otomatis menganalisis foto menggunakan perceptual **dHash 64-bit** + skor ketajaman **Laplacian** lewat `<canvas>` lokal (hardware-accelerated, **tanpa install library & tanpa upload!**). Otomatis menandai foto paling tajam sebagai **TERBAIK** dan mengumpulkan foto mirip, blur, atau kepencet gelap di saku.
 - **👯 Deteksi Duplikat 3-Tahap yang Cepat**: Cek ukuran file → hash parsial multi-segmen → hash penuh SHA-256. Otomatis memprioritaskan file asli di folder utama (mis. `DCIM/Camera`) untuk dipertahankan.
-- **🗑 Audit Penyimpanan & Pembersih Sampah**: Temukan folder paling boros, screenshot lama, file berukuran besar, installer APK, media *WhatsApp Sent*, arsip lama (`.zip`/`.rar`/`.7z`/`.iso`), file temp, dan file kosong 0-byte.
+- **🗑 Audit Penyimpanan & Pembersih Sampah Mendalam**: Temukan folder paling boros, screenshot lama, file berukuran besar, **`.temp`/`.tmp` tersembunyi** (termasuk `WhatsApp/.Shared`), **`.trashed-*`** (sampah galeri tersembunyi), **`.thumbnails`**, cache tersembunyi WhatsApp (`.Statuses`/`.Links`), installer APK, media *WhatsApp Sent*, arsip lama (`.zip`/`.rar`/`.7z`/`.iso`), dan file kosong 0-byte.
 - **⚡ Zero Dependencies & 100% Privat**: 100% Python standard library — tidak perlu `pip install` apa pun, berjalan offline di HP sendiri, dan Web UI hanya bind ke `127.0.0.1` dengan token CSRF per sesi.
 
 ---
@@ -77,7 +77,7 @@ Tersedia 9 menu di Sidebar Drawer:
 - **✨ Mirip & Blur** — deteksi visual foto mirip/burst (dHash) & foto blur/gelap langsung di browser HP
 - **Screenshot** — filter screenshot lama berdasarkan umur hari
 - **File Besar** — cari file >= ukuran MB tertentu
-- **Sampah** — APK, WhatsApp Sent, arsip lama, file sementara, & 0-byte
+- **Sampah** — `.trashed-*`, `.thumbnails`, `.temp`/`.tmp` tersembunyi, cache WA (`.Statuses`/`.Links`), APK, WhatsApp Sent, arsip lama, & 0-byte
 - **Galeri Folder** — jelajahi, cari nama file, & sortir foto/video per folder secara visual
 - **Karantina** — review isi `_ReviewHapus`, pulihkan satu per satu / semua, atau kosongkan permanen
 

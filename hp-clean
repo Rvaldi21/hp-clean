@@ -31,7 +31,7 @@ import zipfile
 from dataclasses import dataclass, asdict
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-__version__ = "1.3.0"
+__version__ = "1.3.1"
 
 STORAGE_ROOT = pathlib.Path("/storage/emulated/0")
 QUARANTINE_DIR = STORAGE_ROOT / "_ReviewHapus"
@@ -74,7 +74,7 @@ AUDIO_EXTS = {".mp3", ".m4a", ".wav", ".ogg", ".opus", ".flac", ".aac"}
 ARCHIVE_EXTS = {".zip", ".rar", ".7z", ".tar", ".gz", ".xz", ".bz2", ".iso"}
 DOC_EXTS = {".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".csv", ".md", ".epub"}
 APK_EXTS = {".apk", ".xapk", ".apks", ".apkm"}
-JUNK_EXTS = {".tmp", ".temp", ".log", ".bak", ".crdownload", ".part"}
+JUNK_EXTS = {".tmp", ".temp", ".log", ".bak", ".crdownload", ".part", ".cache", ".exo", ".chk", ".dmp"}
 
 # ANSI colors for Termux readability
 class C:
@@ -727,27 +727,113 @@ def scan_large_files(
 def scan_junk(custom_path: Optional[str] = None) -> Dict[str, Any]:
     roots = resolve_scan_roots(custom_path)
     buckets: Dict[str, List[Dict[str, Any]]] = {
+        "trashed": [],
+        "thumbnails": [],
+        "temp_files": [],
+        "wa_hidden_cache": [],
         "apk": [],
         "whatsapp_sent": [],
-        "empty_files": [],
-        "temp_files": [],
         "old_archives": [],
+        "empty_files": [],
     }
     cutoff_archive = time.time() - 60 * 86400
+    seen_paths = set()
 
     for fe in iter_files(roots, include_top_files=(custom_path is None)):
         rel_l = fe.rel.lower()
+        seen_paths.add(fe.path)
         d = asdict(fe)
         if fe.size == 0:
             buckets["empty_files"].append(d)
         elif fe.ext in APK_EXTS:
             buckets["apk"].append(d)
-        elif fe.ext in JUNK_EXTS:
+        elif fe.ext in JUNK_EXTS or fe.name.lower() in (".temp", "temp"):
             buckets["temp_files"].append(d)
         elif ("whatsapp" in rel_l) and ("/sent/" in rel_l):
             buckets["whatsapp_sent"].append(d)
         elif fe.ext in ARCHIVE_EXTS and fe.mtime <= cutoff_archive:
             buckets["old_archives"].append(d)
+
+    # Targeted hidden-junk pass: .trashed-*, .thumbnails/*, hidden .temp/.tmp, WA .Shared/.Statuses/.Links
+    root_prefix = str(STORAGE_ROOT).rstrip("/") + "/"
+    root_prefix_len = len(root_prefix)
+    hard_skip_dirs = {
+        "_ReviewHapus",
+        "Android/data",
+        "Android/obb",
+        ".DataStorage",
+        ".Uc2DataStorage",
+        ".UTSystemConfig",
+        ".Uc2UTSystemConfig",
+        ".sandisk",
+    }
+
+    def _make_dict(full_s: str, name: str, st: os.stat_result) -> Dict[str, Any]:
+        rel = full_s[root_prefix_len:] if full_s.startswith(root_prefix) else full_s
+        dot = name.rfind(".")
+        ext = name[dot:].lower() if dot > 0 else ""
+        return {
+            "path": full_s,
+            "rel": rel,
+            "name": name,
+            "size": st.st_size,
+            "mtime": st.st_mtime,
+            "ext": ext,
+            "category": "Sampah",
+        }
+
+    # Stack entries: (dir_path, mode) where mode in ("normal", "thumbnails", "wa_hidden")
+    stack: List[Tuple[str, str]] = [(str(r), "normal") for r in roots if r.is_dir()]
+    while stack:
+        cur_dir, mode = stack.pop()
+        rel_dp = cur_dir[root_prefix_len:] if cur_dir.startswith(root_prefix) else cur_dir
+        try:
+            with os.scandir(cur_dir) as it:
+                for de in it:
+                    name = de.name
+                    nl = name.lower()
+                    if nl == ".nomedia":
+                        continue
+                    try:
+                        if de.is_dir(follow_symlinks=False):
+                            if name in hard_skip_dirs or f"{rel_dp}/{name}" in hard_skip_dirs:
+                                continue
+                            if nl in (".thumbnails", "thumbnails") or mode == "thumbnails":
+                                stack.append((de.path, "thumbnails"))
+                            elif nl in (".shared", ".statuses", ".links") and "whatsapp" in rel_dp.lower():
+                                stack.append((de.path, "wa_hidden"))
+                            elif mode != "normal":
+                                stack.append((de.path, mode))
+                            elif not name.startswith("."):
+                                stack.append((de.path, "normal"))
+                        elif de.is_file(follow_symlinks=False):
+                            fp = de.path
+                            if fp in seen_paths:
+                                continue
+                            dot = nl.rfind(".")
+                            ext = nl[dot:] if dot > 0 else ""
+                            is_temp_name = (ext in JUNK_EXTS) or (nl in (".temp", "temp"))
+                            is_trashed = nl.startswith(".trashed")
+                            is_thumbdata = nl.startswith(".thumbdata") or "thumbdata" in nl
+
+                            if not (is_trashed or is_thumbdata or is_temp_name or mode in ("thumbnails", "wa_hidden")):
+                                continue
+
+                            st = de.stat(follow_symlinks=False)
+                            d = _make_dict(fp, name, st)
+                            seen_paths.add(fp)
+                            if is_trashed:
+                                buckets["trashed"].append(d)
+                            elif is_temp_name:
+                                buckets["temp_files"].append(d)
+                            elif mode == "thumbnails" or is_thumbdata:
+                                buckets["thumbnails"].append(d)
+                            elif mode == "wa_hidden":
+                                buckets["wa_hidden_cache"].append(d)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
 
     for k in buckets:
         buckets[k].sort(key=lambda x: x["size"], reverse=True)
@@ -2504,10 +2590,13 @@ async function renderJunk(force=false, seq=renderSeq, signal=null) {
   const data = (!force && cache.junk) ? cache.junk : (cache.junk = await api(`/api/junk${force?"?refresh=1":""}`, { signal }));
   if (seq !== renderSeq) return;
   const labels = {
-    apk: "Installer APK (.apk/.xapk)",
+    trashed: "Sampah Galeri Tersembunyi (.trashed-*)",
+    thumbnails: "Cache Thumbnail Galeri (.thumbnails)",
+    temp_files: "File Sementara (.temp/.tmp/.log/.bak)",
+    wa_hidden_cache: "Cache Tersembunyi WhatsApp (.Statuses/.Links)",
     whatsapp_sent: "WhatsApp Sent (Media Terkirim)",
+    apk: "Installer APK (.apk/.xapk)",
     old_archives: "Arsip Lama > 60 hari (.zip/.rar/.7z)",
-    temp_files: "File Sementara (.tmp/.log/.bak)",
     empty_files: "File Kosong (0 Byte)",
   };
   let html = `<div class="card"><h3>Total Kandidat Sampah: ${data.total_count} file (${fmtSize(data.total_size)})</h3>
@@ -3246,10 +3335,13 @@ def cmd_junk(custom_path: Optional[str] = None, do_quarantine: bool = False, ass
     print(f"{C.CYAN}Mencari kandidat file sampah...{C.RESET}")
     data = scan_junk(custom_path=custom_path)
     labels = [
-        ("apk", "Installer APK (.apk/.xapk)"),
+        ("trashed", "Sampah Galeri Tersembunyi (.trashed-*)"),
+        ("thumbnails", "Cache Thumbnail Galeri (.thumbnails)"),
+        ("temp_files", "File Sementara (.temp/.tmp/.log/.bak)"),
+        ("wa_hidden_cache", "Cache Tersembunyi WA (.Statuses/.Links)"),
         ("whatsapp_sent", "WhatsApp Sent (Media Terkirim)"),
+        ("apk", "Installer APK (.apk/.xapk)"),
         ("old_archives", "Arsip Lama > 60 hari (.zip/.rar/.7z)"),
-        ("temp_files", "File Sementara (.tmp/.log/.bak)"),
         ("empty_files", "File Kosong (0 Byte)"),
     ]
     print(f"\n{C.BOLD}=== KANDIDAT FILE SAMPAH ==={C.RESET}")
