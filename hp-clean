@@ -27,10 +27,11 @@ import sys
 import threading
 import time
 import urllib.parse
+import zipfile
 from dataclasses import dataclass, asdict
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-__version__ = "1.2.1"
+__version__ = "1.3.0"
 
 STORAGE_ROOT = pathlib.Path("/storage/emulated/0")
 QUARANTINE_DIR = STORAGE_ROOT / "_ReviewHapus"
@@ -1049,6 +1050,309 @@ def scan_similar_photos(
     }
 
 
+# -------------------- Installed Apps Scanner & Actions --------------------
+
+PKG_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z0-9_]+)+$")
+
+KNOWN_APP_NAMES = {
+    "com.whatsapp": "WhatsApp",
+    "com.whatsapp.w4b": "WhatsApp Business",
+    "com.instagram.android": "Instagram",
+    "com.facebook.katana": "Facebook",
+    "com.facebook.orca": "Messenger",
+    "com.facebook.lite": "Facebook Lite",
+    "com.ss.android.ugc.trill": "TikTok",
+    "com.zhiliaoapp.musically": "TikTok",
+    "org.telegram.messenger": "Telegram",
+    "com.twitter.android": "X (Twitter)",
+    "com.spotify.music": "Spotify",
+    "com.netflix.mediaclient": "Netflix",
+    "com.gojek.app": "Gojek",
+    "com.gojek.gopay": "GoPay",
+    "com.tokopedia.tkpd": "Tokopedia",
+    "com.shopee.id": "Shopee",
+    "com.shopeepay.id": "ShopeePay",
+    "id.dana": "DANA",
+    "com.grabtaxi.passenger": "Grab",
+    "com.bca.msb": "BCA mobile",
+    "com.bca.mybca.omni.android": "myBCA",
+    "com.mobile.legends": "Mobile Legends",
+    "com.proxima.dfm": "Delta Force",
+    "com.lemon.lvoverseas": "CapCut",
+    "com.canva.editor": "Canva",
+    "com.openai.chatgpt": "ChatGPT",
+    "com.termux": "Termux",
+    "com.discord": "Discord",
+    "com.reddit.frontpage": "Reddit",
+    "com.google.android.youtube": "YouTube",
+    "com.google.android.apps.adm": "Find My Device",
+    "com.sec.android.app.sbrowser": "Samsung Internet",
+}
+
+
+def prettify_pkg_name(pkg: str) -> str:
+    if pkg in KNOWN_APP_NAMES:
+        return KNOWN_APP_NAMES[pkg]
+    skip = {"com", "org", "net", "io", "id", "co", "jp", "uk", "de", "app", "apps", "android", "mobile", "client", "twa"}
+    parts = [p for p in pkg.split(".") if p.lower() not in skip]
+    if not parts:
+        parts = pkg.split(".")[-2:]
+    label = " ".join(parts[:3]).replace("_", " ").replace("-", " ")
+    words = []
+    for w in label.split():
+        words.append(w.upper() if len(w) <= 3 and w.isalpha() else w.capitalize())
+    return " ".join(words) or pkg
+
+
+def _try_read_usage_stats() -> Dict[str, float]:
+    """
+    Optional: if Shizuku (rish) or connected Wireless ADB is available on the phone,
+    read exact lastTimeUsed timestamps from Android's usagestats service.
+    Returns {package_name: last_used_unix_ts} or empty dict on standard unrooted Termux.
+    """
+    cmds: List[List[str]] = []
+    if shutil.which("rish"):
+        cmds.append(["rish", "-c", "dumpsys usagestats --proto 2>/dev/null || dumpsys usagestats"])
+    if shutil.which("adb"):
+        cmds.append(["adb", "shell", "dumpsys", "usagestats"])
+
+    usage: Dict[str, float] = {}
+    pkg_pat = re.compile(r'package=([a-zA-Z0-9._]+).*?lastTimeUsed="([^"]+)"')
+    for cmd_args in cmds:
+        try:
+            proc = subprocess.run(cmd_args, capture_output=True, text=True, timeout=3)
+            if proc.returncode != 0 or not proc.stdout:
+                continue
+            for m in pkg_pat.finditer(proc.stdout):
+                pkg, ts_str = m.group(1), m.group(2)
+                try:
+                    dt = datetime.datetime.strptime(ts_str[:19], "%Y-%m-%d %H:%M:%S")
+                    ts = dt.timestamp()
+                    if ts > usage.get(pkg, 0.0):
+                        usage[pkg] = ts
+                except ValueError:
+                    pass
+            if usage:
+                break
+        except Exception:
+            continue
+    return usage
+
+
+def scan_installed_apps() -> Dict[str, Any]:
+    """Scan 3rd-party installed Android apps using Termux `cmd package` (no root required)."""
+    cmd_bin = shutil.which("cmd")
+    if not cmd_bin:
+        return {
+            "available": False,
+            "error": "Perintah 'cmd' tidak ditemukan (khusus Android/Termux).",
+            "count": 0,
+            "total_size": 0,
+            "stale_count": 0,
+            "has_usage_stats": False,
+            "items": [],
+        }
+
+    try:
+        out_f = subprocess.run([cmd_bin, "package", "list", "packages", "-3", "-f"], capture_output=True, text=True, timeout=15).stdout
+        out_i = subprocess.run([cmd_bin, "package", "list", "packages", "-3", "-i"], capture_output=True, text=True, timeout=15).stdout
+    except Exception as e:
+        return {
+            "available": False,
+            "error": f"Gagal membaca daftar aplikasi: {e}",
+            "count": 0,
+            "total_size": 0,
+            "stale_count": 0,
+            "has_usage_stats": False,
+            "items": [],
+        }
+
+    installers: Dict[str, str] = {}
+    for line in out_i.splitlines():
+        if not line.startswith("package:"):
+            continue
+        parts = line[8:].split()
+        if not parts:
+            continue
+        pkg = parts[0]
+        inst = ""
+        for p in parts[1:]:
+            if p.startswith("installer="):
+                inst = p.split("=", 1)[1]
+        installers[pkg] = inst
+
+    usage_map = _try_read_usage_stats()
+    has_usage = bool(usage_map)
+    now = time.time()
+    items: List[Dict[str, Any]] = []
+    seen = set()
+
+    for line in out_f.splitlines():
+        if not line.startswith("package:"):
+            continue
+        body = line[8:]
+        if "=" not in body:
+            continue
+        apk_path, pkg = body.rsplit("=", 1)
+        pkg = pkg.strip()
+        if not pkg or pkg in seen:
+            continue
+        seen.add(pkg)
+
+        app_dir = os.path.dirname(apk_path)
+        total_sz = 0
+        mtime = 0.0
+        try:
+            st = os.stat(apk_path)
+            mtime = st.st_mtime
+            stack = [app_dir]
+            while stack:
+                d = stack.pop()
+                try:
+                    with os.scandir(d) as it:
+                        for de in it:
+                            try:
+                                if de.is_dir(follow_symlinks=False):
+                                    stack.append(de.path)
+                                elif de.is_file(follow_symlinks=False):
+                                    total_sz += de.stat(follow_symlinks=False).st_size
+                            except OSError:
+                                pass
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+        is_factory = mtime < 1300000000  # Jan 2009 Android OEM factory epoch
+        days_upd = 9999 if is_factory else max(0, int((now - mtime) // 86400))
+        raw_inst = installers.get(pkg, "")
+        if raw_inst == "com.android.vending":
+            source = "Play Store"
+        elif is_factory or pkg.startswith(("com.xiaomi.", "com.miui.", "com.mi.")):
+            source = "Bawaan OEM"
+        elif raw_inst in ("", "null"):
+            source = "Sideload / APK"
+        else:
+            source = raw_inst
+
+        last_used = usage_map.get(pkg)
+        days_used = max(0, int((now - last_used) // 86400)) if last_used else None
+        if has_usage and days_used is not None:
+            is_stale = days_used >= 30
+        else:
+            is_stale = (days_upd >= 90) or is_factory
+
+        items.append({
+            "package": pkg,
+            "name": prettify_pkg_name(pkg),
+            "apk_path": apk_path,
+            "size": total_sz,
+            "mtime": mtime,
+            "is_factory": is_factory,
+            "days_since_update": days_upd,
+            "last_used": last_used,
+            "days_since_used": days_used,
+            "stale": is_stale,
+            "source": source,
+            "is_sideload": source == "Sideload / APK",
+            "protected": pkg == "com.termux" or pkg.startswith("com.termux."),
+        })
+
+    items.sort(key=lambda x: x["size"], reverse=True)
+    return {
+        "available": True,
+        "count": len(items),
+        "total_size": sum(x["size"] for x in items),
+        "stale_count": sum(1 for x in items if x["stale"]),
+        "sideload_count": sum(1 for x in items if x["is_sideload"]),
+        "has_usage_stats": has_usage,
+        "items": items,
+    }
+
+
+def extract_apk_icon(apk_path: str) -> Optional[Tuple[bytes, str]]:
+    """Extract launcher PNG/WebP icon from base.apk or sibling density split APKs (stdlib zipfile)."""
+    app_dir = os.path.dirname(apk_path)
+    candidates_apk = [apk_path]
+    try:
+        for fn in sorted(os.listdir(app_dir)):
+            if fn.startswith("split_config.") and fn.endswith(".apk") and ("dpi" in fn):
+                candidates_apk.append(os.path.join(app_dir, fn))
+    except OSError:
+        pass
+
+    for zp in candidates_apk:
+        try:
+            with zipfile.ZipFile(zp, "r") as z:
+                names = z.namelist()
+                icons = [
+                    n for n in names
+                    if ("ic_launcher" in n or "app_icon" in n)
+                    and n.endswith((".png", ".webp"))
+                    and "foreground" not in n
+                    and "background" not in n
+                    and "monochrome" not in n
+                ]
+                if not icons:
+                    icons = [n for n in names if "ic_launcher" in n and n.endswith((".png", ".webp"))]
+                if icons:
+                    icons.sort(key=lambda s: (0 if "xxhdpi" in s else (1 if "xhdpi" in s else 2), len(s)))
+                    chosen = icons[0]
+                    data = z.read(chosen)
+                    mime = "image/webp" if chosen.endswith(".webp") else "image/png"
+                    return data, mime
+        except Exception:
+            continue
+    return None
+
+
+def _validate_pkg(pkg: str) -> str:
+    pkg = (pkg or "").strip()
+    if not PKG_RE.match(pkg):
+        raise ValueError("Nama package tidak valid")
+    return pkg
+
+
+def trigger_app_uninstall(pkg: str) -> Dict[str, Any]:
+    pkg = _validate_pkg(pkg)
+    if pkg == "com.termux" or pkg.startswith("com.termux."):
+        raise ValueError("Termux dilindungi agar tidak ter-uninstall secara tidak sengaja")
+    am_bin = shutil.which("am")
+    if not am_bin:
+        raise RuntimeError("Perintah 'am' tidak ditemukan di Termux")
+    subprocess.Popen(
+        [am_bin, "start", "-a", "android.intent.action.DELETE", "-d", f"package:{pkg}"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return {"ok": True, "package": pkg, "message": f"Dialog uninstall Android dibuka untuk {pkg}"}
+
+
+def trigger_app_info(pkg: str) -> Dict[str, Any]:
+    pkg = _validate_pkg(pkg)
+    am_bin = shutil.which("am")
+    if not am_bin:
+        raise RuntimeError("Perintah 'am' tidak ditemukan di Termux")
+    subprocess.Popen(
+        [am_bin, "start", "-a", "android.settings.APPLICATION_DETAILS_SETTINGS", "-d", f"package:{pkg}"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return {"ok": True, "package": pkg, "message": f"Halaman App Info dibuka untuk {pkg}"}
+
+
+def trigger_apps_settings() -> Dict[str, Any]:
+    am_bin = shutil.which("am")
+    if not am_bin:
+        raise RuntimeError("Perintah 'am' tidak ditemukan di Termux")
+    subprocess.Popen(
+        [am_bin, "start", "-a", "android.settings.MANAGE_APPLICATIONS_SETTINGS"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return {"ok": True, "message": "Pengaturan Aplikasi Android dibuka"}
+
+
 # -------------------- Web UI (Mobile Gallery Cleaner) --------------------
 
 WEB_HTML = r"""<!DOCTYPE html>
@@ -1265,6 +1569,18 @@ WEB_HTML = r"""<!DOCTYPE html>
   .list-path { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .tag-keep { background: rgba(52,199,123,0.18); color: var(--ok); padding: 2px 6px; border-radius: 6px; font-size: 10.5px; font-weight: 700; }
   .tag-dupe { background: rgba(239,83,80,0.18); color: var(--danger); padding: 2px 6px; border-radius: 6px; font-size: 10.5px; font-weight: 700; }
+  .app-avatar {
+    width: 46px; height: 46px; border-radius: 12px; flex: 0 0 46px;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 17px; font-weight: 800; color: #fff; position: relative; overflow: hidden;
+  }
+  .app-avatar img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  .app-card {
+    background: var(--card2); border: 1px solid var(--border); border-radius: 12px;
+    padding: 10px; margin-bottom: 8px; display: flex; flex-direction: column; gap: 8px;
+  }
+  .app-top { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .app-actions { display: flex; gap: 6px; justify-content: flex-end; flex-wrap: wrap; }
 
   /* Floating action bar */
   .fab-bar {
@@ -1313,12 +1629,16 @@ WEB_HTML = r"""<!DOCTYPE html>
 <div class="sidebar-backdrop" id="sidebar-backdrop" onclick="closeSidebar()"></div>
 <aside class="sidebar" id="sidebar" aria-label="Navigasi hp-clean">
   <div class="sidebar-head">
-    <div class="brand">🧹 hp-clean <span class="ver-tag">v1.2</span></div>
+    <div class="brand">🧹 hp-clean <span class="ver-tag">v1.3</span></div>
     <button class="close-btn" onclick="closeSidebar()" aria-label="Tutup menu">✕</button>
   </div>
   <nav class="nav-list">
     <button class="nav-item active" data-tab="audit" data-title="Ringkasan">
       <span class="nav-left"><span class="nav-ico">📊</span><span>Ringkasan</span></span>
+    </button>
+    <button class="nav-item" data-tab="apps" data-title="Aplikasi Terpasang">
+      <span class="nav-left"><span class="nav-ico">📲</span><span>Aplikasi</span></span>
+      <span class="nav-badge" id="nav-apps-badge">...</span>
     </button>
     <button class="nav-item" data-tab="dupes" data-title="File Duplikat">
       <span class="nav-left"><span class="nav-ico">👯</span><span>Duplikat</span></span>
@@ -1392,6 +1712,7 @@ let selected = new Map(); // path -> {size, category}
 let cache = {};
 let browseState = { folder: "", sort: "newest", mediaOnly: true, query: "", offset: 0, items: [], total: 0 };
 let smartState = { folder: "", limit: 180, sensitivity: 10, running: false, stopFlag: false, subTab: "similar", result: null };
+let appsState = { sort: "largest", filter: "all", query: "" };
 let modalItem = null;
 let tabAbort = null;
 let renderSeq = 0;
@@ -1632,6 +1953,166 @@ async function renderAudit(force=false, seq=renderSeq, signal=null) {
   }
   html += `</div>`;
   app.innerHTML = html;
+}
+
+function pkgColor(pkg) {
+  const palette = ["#4f8cff","#7c5cff","#e056fd","#ff6b6b","#f59e0b","#10b981","#06b6d4","#ec4899","#6366f1"];
+  let h = 0;
+  for (let i = 0; i < pkg.length; i++) h = ((h << 5) - h + pkg.charCodeAt(i)) | 0;
+  return palette[Math.abs(h) % palette.length];
+}
+
+function appAgeLabel(it, hasUsage) {
+  if (hasUsage && it.days_since_used !== null && it.days_since_used !== undefined) {
+    if (it.days_since_used === 0) return "Dipakai hari ini";
+    return `Terakhir dipakai ${it.days_since_used}h lalu`;
+  }
+  if (it.is_factory) return "Bawaan / belum pernah update";
+  if (it.days_since_update === 0) return "Update hari ini";
+  if (it.days_since_update < 30) return `Update ${it.days_since_update}h lalu`;
+  if (it.days_since_update < 365) return `Update ${Math.floor(it.days_since_update/30)}bln lalu`;
+  return `Update ${Math.floor(it.days_since_update/365)}thn lalu`;
+}
+
+function renderAppsList(data) {
+  const container = document.getElementById("apps-list");
+  if (!container) return;
+  let list = (data.items || []).slice();
+  const q = appsState.query.trim().toLowerCase();
+  if (q) list = list.filter(it => it.name.toLowerCase().includes(q) || it.package.toLowerCase().includes(q));
+  if (appsState.filter === "stale") list = list.filter(it => it.stale);
+  else if (appsState.filter === "large") list = list.filter(it => it.size >= 100 * 1024 * 1024);
+  else if (appsState.filter === "sideload") list = list.filter(it => it.is_sideload);
+
+  if (appsState.sort === "oldest") {
+    list.sort((a, b) => {
+      if (data.has_usage_stats) {
+        return (b.days_since_used ?? 9999) - (a.days_since_used ?? 9999);
+      }
+      if (a.is_factory !== b.is_factory) return a.is_factory ? 1 : -1;
+      return b.days_since_update - a.days_since_update;
+    });
+  } else if (appsState.sort === "newest") {
+    list.sort((a, b) => b.mtime - a.mtime);
+  } else if (appsState.sort === "name") {
+    list.sort((a, b) => a.name.localeCompare(b.name));
+  } else {
+    list.sort((a, b) => b.size - a.size);
+  }
+
+  const countEl = document.getElementById("apps-shown-count");
+  if (countEl) countEl.textContent = `Menampilkan ${list.length} dari ${data.count} aplikasi`;
+
+  if (!list.length) {
+    container.innerHTML = `<div class="card muted">Tidak ada aplikasi yang cocok dengan filter ini.</div>`;
+    return;
+  }
+
+  container.innerHTML = list.map(it => {
+    const initial = esc((it.name || it.package || "?").charAt(0).toUpperCase());
+    const bg = pkgColor(it.package);
+    const badges = [];
+    if (it.stale) badges.push(`<span class="tag-blur">${data.has_usage_stats ? "Jarang Dipakai" : "Lama > 90h"}</span>`);
+    if (it.is_sideload) badges.push(`<span class="tag-sim">Sideload</span>`);
+    if (it.protected) badges.push(`<span class="tag-keep">Termux</span>`);
+    return `<div class="app-card">
+      <div class="app-top">
+        <div class="app-avatar" style="background:${bg}">
+          <span>${initial}</span>
+          <img loading="lazy" decoding="async" src="/app-icon?pkg=${encodeURIComponent(it.package)}" alt="" onerror="this.remove()">
+        </div>
+        <div class="list-info">
+          <div class="list-name">${esc(it.name)} ${badges.join(" ")}</div>
+          <div class="list-path">${esc(it.package)}</div>
+          <div class="muted" style="font-size:11px"><b>${fmtSize(it.size)}</b> · ${esc(appAgeLabel(it, data.has_usage_stats))} · ${esc(it.source)}</div>
+        </div>
+      </div>
+      <div class="app-actions">
+        <button class="btn btn-sm" onclick="openAppInfo(${JSON.stringify(it.package).replace(/"/g,'&quot;')})">ℹ Info / Cache</button>
+        <button class="btn btn-danger btn-sm" ${it.protected?"disabled":""} onclick="uninstallApp(${JSON.stringify(it.package).replace(/"/g,'&quot;')}, ${JSON.stringify(it.name).replace(/"/g,'&quot;')})">🗑 Uninstall</button>
+      </div>
+    </div>`;
+  }).join("");
+}
+
+async function renderApps(force=false, seq=renderSeq, signal=null) {
+  const app = document.getElementById("app");
+  if (force || !cache.apps) app.innerHTML = renderSkeleton("Membaca aplikasi terpasang...");
+  const data = (!force && cache.apps) ? cache.apps : (cache.apps = await api(`/api/apps${force?"?refresh=1":""}`, { signal }));
+  if (seq !== renderSeq) return;
+
+  const badge = document.getElementById("nav-apps-badge");
+  if (badge) badge.textContent = String(data.count || 0);
+
+  if (!data.available) {
+    app.innerHTML = `<div class="card"><h3>Aplikasi Terpasang</h3><div class="muted">${esc(data.error || "Tidak tersedia di perangkat ini.")}</div></div>`;
+    return;
+  }
+
+  const tipText = data.has_usage_stats
+    ? "Riwayat terakhir dipakai terbaca langsung dari sistem (Shizuku/ADB aktif)."
+    : "Tanpa root, Android membatasi log jam buka aplikasi. Kandidat jarang dipakai dideteksi dari umur terakhir update (> 90 hari), ukuran APK, & sumber install. Klik <b>ℹ Info / Cache</b> untuk cek data/cache persisnya.";
+
+  app.innerHTML = `<div class="card">
+    <div class="row" style="margin-bottom:6px">
+      <div>
+        <h3>${data.count} Aplikasi Terpasang</h3>
+        <div class="muted">Total ukuran APK + lib: <b>${fmtSize(data.total_size)}</b> · ${data.stale_count} lama/jarang update</div>
+      </div>
+      <div class="row">
+        <button class="btn btn-sm" onclick="openAppsSettings()">⚙ Pengaturan</button>
+        <button class="btn btn-primary btn-sm" onclick="renderTab('apps', true)">🔄 Refresh</button>
+      </div>
+    </div>
+    <div class="muted" style="font-size:11.5px;line-height:1.4;margin-bottom:10px">${tipText}</div>
+    <div class="controls-grid">
+      <select class="full" onchange="appsState.sort=this.value; renderAppsList(cache.apps)">
+        <option value="largest" ${appsState.sort==="largest"?"selected":""}>Urutkan: Ukuran Terbesar</option>
+        <option value="oldest" ${appsState.sort==="oldest"?"selected":""}>Urutkan: Terlama / Jarang Dipakai</option>
+        <option value="newest" ${appsState.sort==="newest"?"selected":""}>Urutkan: Terbaru Diinstall</option>
+        <option value="name" ${appsState.sort==="name"?"selected":""}>Urutkan: Nama (A–Z)</option>
+      </select>
+    </div>
+    <input type="search" class="search-input" style="margin-top:0" placeholder="🔎 Cari nama atau package aplikasi..." value="${esc(appsState.query)}" oninput="appsState.query=this.value; renderAppsList(cache.apps)">
+    <div class="sub-pills">
+      <button class="sub-pill ${appsState.filter==="all"?"active":""}" onclick="appsState.filter='all'; renderApps(false)">Semua (${data.count})</button>
+      <button class="sub-pill ${appsState.filter==="stale"?"active":""}" onclick="appsState.filter='stale'; renderApps(false)">⚠ Lama > 90h (${data.stale_count})</button>
+      <button class="sub-pill ${appsState.filter==="large"?"active":""}" onclick="appsState.filter='large'; renderApps(false)">📦 >= 100 MB</button>
+      <button class="sub-pill ${appsState.filter==="sideload"?"active":""}" onclick="appsState.filter='sideload'; renderApps(false)">🔧 Sideload (${data.sideload_count})</button>
+    </div>
+    <div class="muted" id="apps-shown-count" style="margin-top:8px;font-size:11.5px"></div>
+  </div>
+  <div id="apps-list"></div>`;
+
+  renderAppsList(data);
+}
+
+async function uninstallApp(pkg, name) {
+  try {
+    await api("/api/apps/uninstall", { method: "POST", body: JSON.stringify({ package: pkg }) });
+    showToast(`Dialog uninstall dibuka untuk ${name}. Setelah klik OK, tekan Refresh.`);
+    delete cache.apps;
+  } catch (e) {
+    showToast(`Gagal: ${e.message}`);
+  }
+}
+
+async function openAppInfo(pkg) {
+  try {
+    await api("/api/apps/info", { method: "POST", body: JSON.stringify({ package: pkg }) });
+    showToast("Membuka halaman App Info di Android...");
+  } catch (e) {
+    showToast(`Gagal: ${e.message}`);
+  }
+}
+
+async function openAppsSettings() {
+  try {
+    await api("/api/apps/settings", { method: "POST", body: JSON.stringify({}) });
+    showToast("Membuka Pengaturan Aplikasi Android...");
+  } catch (e) {
+    showToast(`Gagal: ${e.message}`);
+  }
 }
 
 async function renderDupes(force=false, seq=renderSeq, signal=null) {
@@ -2232,6 +2713,7 @@ function renderTab(tab, force=false) {
   };
 
   if (tab === "audit") renderAudit(force, mySeq, sig).catch(catchAbort);
+  else if (tab === "apps") renderApps(force, mySeq, sig).catch(catchAbort);
   else if (tab === "dupes") renderDupes(force, mySeq, sig).catch(catchAbort);
   else if (tab === "smart") renderSmart().catch(catchAbort);
   else if (tab === "screenshots") renderScreenshots(30, force, mySeq, sig).catch(catchAbort);
@@ -2243,6 +2725,11 @@ function renderTab(tab, force=false) {
 
 document.querySelectorAll(".nav-item").forEach(b => b.addEventListener("click", () => renderTab(b.dataset.tab)));
 refreshQuarantineBadge();
+api("/api/apps").then(d => {
+  cache.apps = d;
+  const nb = document.getElementById("nav-apps-badge");
+  if (nb && d && d.available) nb.textContent = String(d.count || 0);
+}).catch(() => {});
 renderTab("audit");
 </script>
 </body>
@@ -2413,8 +2900,32 @@ def make_web_handler(csrf_token: str):
                             shutil.copyfileobj(f, self.wfile, length=65536)
                     return
 
+                if parsed.path == "/app-icon":
+                    pkg = qs.get("pkg", [""])[0]
+                    try:
+                        pkg = _validate_pkg(pkg)
+                    except ValueError:
+                        self.send_error(404)
+                        return
+                    apps_data = get_cached("apps", scan_installed_apps, False)
+                    apk_path = next((x["apk_path"] for x in apps_data.get("items", []) if x["package"] == pkg), None)
+                    icon_res = extract_apk_icon(apk_path) if apk_path else None
+                    if not icon_res:
+                        self.send_error(404)
+                        return
+                    icon_bytes, icon_mime = icon_res
+                    self.send_response(200)
+                    self.send_header("Content-Type", icon_mime)
+                    self.send_header("Content-Length", str(len(icon_bytes)))
+                    self.send_header("Cache-Control", "private, max-age=3600")
+                    self.end_headers()
+                    self.wfile.write(icon_bytes)
+                    return
+
                 if parsed.path == "/api/audit":
                     self._send_json(get_cached("audit", scan_audit, force))
+                elif parsed.path == "/api/apps":
+                    self._send_json(get_cached("apps", scan_installed_apps, force))
                 elif parsed.path == "/api/dupes":
                     self._send_json(get_cached("dupes", scan_duplicates, force))
                 elif parsed.path == "/api/screenshots":
@@ -2479,6 +2990,16 @@ def make_web_handler(csrf_token: str):
                         delete_all=bool(body.get("all")),
                     )
                     clear_cache()
+                    self._send_json(res)
+                elif parsed.path == "/api/apps/uninstall":
+                    res = trigger_app_uninstall(body.get("package", ""))
+                    clear_cache()
+                    self._send_json(res)
+                elif parsed.path == "/api/apps/info":
+                    res = trigger_app_info(body.get("package", ""))
+                    self._send_json(res)
+                elif parsed.path == "/api/apps/settings":
+                    res = trigger_apps_settings()
                     self._send_json(res)
                 else:
                     self._send_json({"error": "Not found"}, 404)
@@ -2809,6 +3330,63 @@ def cmd_empty(category: Optional[str] = None) -> None:
     print(f"{C.GREEN}Selesai! Dihapus permanen {res['deleted_count']} file, ruang bebas {fmt_size(res['deleted_bytes'])}.{C.RESET}")
 
 
+def cmd_apps(
+    sort_by: str = "largest",
+    stale_days: Optional[int] = None,
+    uninstall_pkg: Optional[str] = None,
+    limit: int = 30,
+) -> None:
+    if uninstall_pkg:
+        res = trigger_app_uninstall(uninstall_pkg)
+        print(f"{C.GREEN}{res['message']}{C.RESET}")
+        return
+
+    print(f"{C.CYAN}Membaca daftar aplikasi terpasang...{C.RESET}")
+    data = scan_installed_apps()
+    if not data.get("available"):
+        print(f"{C.RED}{data.get('error', 'Tidak tersedia')}{C.RESET}")
+        return
+
+    items = list(data["items"])
+    if stale_days is not None:
+        if data["has_usage_stats"]:
+            items = [x for x in items if (x.get("days_since_used") or 9999) >= stale_days]
+        else:
+            items = [x for x in items if x["days_since_update"] >= stale_days or x["is_factory"]]
+
+    if sort_by == "oldest":
+        items.sort(key=lambda x: (x["is_factory"], -(x["days_since_used"] if data["has_usage_stats"] and x["days_since_used"] is not None else x["days_since_update"])))
+    elif sort_by == "newest":
+        items.sort(key=lambda x: x["mtime"], reverse=True)
+    elif sort_by == "name":
+        items.sort(key=lambda x: x["name"].lower())
+    else:
+        items.sort(key=lambda x: x["size"], reverse=True)
+
+    print(f"\n{C.BOLD}=== APLIKASI TERPASANG ({data['count']} app) ==={C.RESET}")
+    print(
+        f"Total ukuran APK+lib: {C.BOLD}{fmt_size(data['total_size'])}{C.RESET} | "
+        f"Lama/jarang update: {C.YELLOW}{data['stale_count']}{C.RESET} | "
+        f"Sideload: {data['sideload_count']}"
+    )
+    if not data["has_usage_stats"]:
+        print(f"{C.DIM}(Info: Tanpa root/Shizuku, Android membatasi log jam buka app — ditampilkan umur terakhir update & ukuran.){C.RESET}")
+
+    for i, it in enumerate(items[:limit], 1):
+        if data["has_usage_stats"] and it.get("days_since_used") is not None:
+            age = f"dipakai {it['days_since_used']}h lalu"
+        elif it["is_factory"]:
+            age = "bawaan OEM"
+        else:
+            age = f"upd {it['days_since_update']}h lalu"
+        flag = f" {C.YELLOW}[LAMA]{C.RESET}" if it["stale"] else ""
+        print(f"  {i:2d}. {fmt_size(it['size']):>9}  {age:<14}  {C.BOLD}{it['name']}{C.RESET} ({C.DIM}{it['package']}{C.RESET}){flag}")
+
+    if len(items) > limit:
+        print(f"\n  {C.DIM}... dan {len(items) - limit} aplikasi lainnya.{C.RESET}")
+    print(f"\n{C.DIM}Tips: 'hp-clean apps --uninstall <package>' atau buka 'hp-clean web --open' -> menu Aplikasi untuk uninstall 1-tap.{C.RESET}")
+
+
 def interactive_menu() -> None:
     while True:
         q_items = list_quarantine()
@@ -2817,16 +3395,17 @@ def interactive_menu() -> None:
         print(f"{C.DIM}Karantina (_ReviewHapus): {len(q_items)} file ({fmt_size(q_sz)}){C.RESET}\n")
         print("  1. 🌐 Buka Galeri Web di Browser HP (Paling Enak buat Foto/Video!)")
         print("  2. 📊 Audit Penyimpanan (Lihat folder paling boros)")
-        print("  3. 👯 Cari & Karantina File/Foto Duplikat")
-        print("  4. ✨ Cari Foto Mirip / Burst Shot")
-        print("  5. 📱 Cari & Karantina Screenshot Lama")
-        print("  6. 📦 Cari & Pilih File Besar (>= 50 MB)")
-        print("  7. 🗑  Cari Sampah (APK, WhatsApp Sent, Arsip lama, 0-byte)")
-        print("  8. 🛡  Kelola Karantina (Lihat / Pulihkan / Hapus Permanen)")
+        print("  3. 📲 Kelola Aplikasi Terpasang (Cek ukuran, jarang update, & Uninstall)")
+        print("  4. 👯 Cari & Karantina File/Foto Duplikat")
+        print("  5. ✨ Cari Foto Mirip / Burst Shot")
+        print("  6. 📱 Cari & Karantina Screenshot Lama")
+        print("  7. 📦 Cari & Pilih File Besar (>= 50 MB)")
+        print("  8. 🗑  Cari Sampah (APK, WhatsApp Sent, Arsip lama, 0-byte)")
+        print("  9. 🛡  Kelola Karantina (Lihat / Pulihkan / Hapus Permanen)")
         print("  0. Keluar")
 
         try:
-            choice = input("\nPilih menu [0-8]: ").strip()
+            choice = input("\nPilih menu [0-9]: ").strip()
         except (EOFError, KeyboardInterrupt):
             print()
             return
@@ -2838,20 +3417,28 @@ def interactive_menu() -> None:
         elif choice == "2":
             cmd_audit()
         elif choice == "3":
-            cmd_dupes(do_quarantine=True)
+            cmd_apps(sort_by="largest")
+            pkg = input("\nMasukkan nama package untuk uninstall (atau Enter kembali): ").strip()
+            if pkg:
+                try:
+                    cmd_apps(uninstall_pkg=pkg)
+                except Exception as e:
+                    print(f"{C.RED}Error: {e}{C.RESET}")
         elif choice == "4":
-            cmd_similar(do_quarantine=True)
+            cmd_dupes(do_quarantine=True)
         elif choice == "5":
+            cmd_similar(do_quarantine=True)
+        elif choice == "6":
             days_s = input("Minimal umur screenshot dalam hari [default 30]: ").strip()
             days = int(days_s) if days_s.isdigit() else 30
             cmd_screenshots(days=days, do_quarantine=True)
-        elif choice == "6":
+        elif choice == "7":
             mb_s = input("Minimal ukuran file dalam MB [default 50]: ").strip()
             min_mb = float(mb_s) if mb_s.replace(".", "", 1).isdigit() else 50.0
             cmd_large(min_mb=min_mb, interactive=True)
-        elif choice == "7":
-            cmd_junk(do_quarantine=True)
         elif choice == "8":
+            cmd_junk(do_quarantine=True)
+        elif choice == "9":
             cmd_quarantine_status()
             sub = input("\n[r] Pulihkan semua  |  [h] Hapus permanen  |  [Enter] Kembali: ").strip().lower()
             if sub == "r":
@@ -2872,6 +3459,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     pa = sub.add_parser("audit", help="Audit folder & kategori penyimpanan")
     pa.add_argument("--path", help="Scan folder tertentu saja")
+
+    papp = sub.add_parser("apps", help="Lihat aplikasi terpasang, cek yang besar/jarang update, & uninstall")
+    papp.add_argument("--sort", choices=["largest", "oldest", "newest", "name"], default="largest", help="Urutan tampilan (default: largest)")
+    papp.add_argument("--stale", type=int, help="Filter aplikasi yang lama tidak update/dipakai (>= N hari)")
+    papp.add_argument("--limit", type=int, default=30, help="Jumlah maksimal ditampilkan")
+    papp.add_argument("--uninstall", metavar="PACKAGE", help="Buka dialog uninstall Android untuk package tertentu")
 
     pd = sub.add_parser("dupes", help="Cari file & foto duplikat")
     pd.add_argument("--path", help="Scan folder tertentu saja")
@@ -2929,6 +3522,13 @@ def main() -> None:
     try:
         if args.cmd == "audit":
             cmd_audit(custom_path=args.path)
+        elif args.cmd == "apps":
+            cmd_apps(
+                sort_by=args.sort,
+                stale_days=args.stale,
+                uninstall_pkg=args.uninstall,
+                limit=args.limit,
+            )
         elif args.cmd == "dupes":
             cmd_dupes(
                 custom_path=args.path,
