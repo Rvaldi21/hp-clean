@@ -22,6 +22,7 @@ import secrets
 import shutil
 import socket
 import socketserver
+import stat
 import subprocess
 import sys
 import threading
@@ -31,7 +32,7 @@ import zipfile
 from dataclasses import dataclass, asdict
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-__version__ = "1.3.2"
+__version__ = "1.3.3"
 
 STORAGE_ROOT = pathlib.Path("/storage/emulated/0")
 QUARANTINE_DIR = STORAGE_ROOT / "_ReviewHapus"
@@ -328,37 +329,66 @@ def quarantine_files(paths: Sequence[str], category: str = "manual") -> Dict[str
     safe_cat = re.sub(r"[^a-zA-Z0-9_\-]", "_", category.strip() or "manual")
     dest_dir = QUARANTINE_DIR / safe_cat
     dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_dir_s = str(dest_dir)
+
+    root_res = os.path.realpath(str(STORAGE_ROOT)).rstrip("/")
+    root_prefix = root_res + "/"
+    q_prefix = os.path.realpath(str(QUARANTINE_DIR)).rstrip("/") + "/"
+    try:
+        existing_names = set(os.listdir(dest_dir_s))
+    except OSError:
+        existing_names = set()
 
     manifest = load_manifest()
     moved = []
     errors = []
     total_bytes = 0
+    now_iso = datetime.datetime.now().isoformat(timespec="seconds")
 
     for raw_p in paths:
-        src = pathlib.Path(raw_p)
+        src_s = str(raw_p)
         try:
-            if not src.exists() or not src.is_file():
-                errors.append({"path": raw_p, "error": "File tidak ditemukan"})
+            st = os.lstat(src_s)
+            if not stat.S_ISREG(st.st_mode):
+                errors.append({"path": raw_p, "error": "Bukan file reguler"})
                 continue
-            if not is_within_storage(src):
-                errors.append({"path": raw_p, "error": "Di luar storage HP"})
-                continue
-            if QUARANTINE_DIR.resolve() in src.resolve().parents:
+            norm_s = os.path.normpath(src_s)
+            if not (norm_s.startswith(root_prefix) or norm_s.startswith("/storage/emulated/0/")):
+                if not is_within_storage(pathlib.Path(src_s)):
+                    errors.append({"path": raw_p, "error": "Di luar storage HP"})
+                    continue
+            if norm_s.startswith(q_prefix) or "/_ReviewHapus/" in norm_s:
                 errors.append({"path": raw_p, "error": "Sudah di dalam karantina"})
                 continue
 
-            size = src.stat().st_size
-            dst = unique_dest_path(dest_dir, src.name)
-            shutil.move(str(src), str(dst))
+            size = st.st_size
+            orig_name = os.path.basename(norm_s)
+            dst_name = orig_name
+            if dst_name in existing_names:
+                stem, suffix = os.path.splitext(orig_name)
+                i = 1
+                while f"{stem}_{i}{suffix}" in existing_names:
+                    i += 1
+                dst_name = f"{stem}_{i}{suffix}"
+            existing_names.add(dst_name)
+            dst_s = os.path.join(dest_dir_s, dst_name)
+
+            try:
+                os.rename(src_s, dst_s)
+            except OSError:
+                shutil.move(src_s, dst_s)
+
+            orig_rel = norm_s[len(root_prefix):] if norm_s.startswith(root_prefix) else norm_s
+            q_rel = dst_s[len(root_prefix):] if dst_s.startswith(root_prefix) else dst_s
             item = {
                 "id": secrets.token_hex(6),
-                "original_path": str(src),
-                "original_rel": rel_storage(src),
-                "quarantine_path": str(dst),
-                "quarantine_rel": rel_storage(dst),
+                "original_path": norm_s,
+                "original_rel": orig_rel,
+                "quarantine_path": dst_s,
+                "quarantine_rel": q_rel,
                 "size": size,
                 "category": safe_cat,
-                "moved_at": datetime.datetime.now().isoformat(timespec="seconds"),
+                "moved_at": now_iso,
             }
             manifest["items"].append(item)
             moved.append(item)
@@ -1778,13 +1808,14 @@ WEB_HTML = r"""<!DOCTYPE html>
 </div>
 
 <div class="fab-bar" id="fab">
-  <div>
+  <div style="flex:1;min-width:120px">
     <div style="font-size:13px;font-weight:700" id="fab-count">0 dipilih</div>
     <div class="muted" style="font-size:11px" id="fab-size">0 B</div>
+    <div class="bar-bg" id="fab-prog-wrap" style="display:none;margin:4px 0 0;height:5px"><div class="bar-fill" id="fab-prog-bar" style="width:0%"></div></div>
   </div>
   <div class="row">
-    <button class="btn btn-sm" onclick="clearSelection()">Batal</button>
-    <button class="btn btn-danger btn-sm" onclick="quarantineSelected()">Pindah ke Karantina</button>
+    <button class="btn btn-sm" id="fab-cancel-btn" onclick="clearSelection()">Batal</button>
+    <button class="btn btn-danger btn-sm" id="fab-move-btn" onclick="quarantineSelected()">Pindah ke Karantina</button>
   </div>
 </div>
 
@@ -1915,28 +1946,66 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") { closeSidebar(); closeModal(); }
 });
 
+let isQuarantining = false;
+
 async function quarantineSelected() {
-  if (!selected.size) return;
+  if (!selected.size || isQuarantining) return;
+  isQuarantining = true;
+  const moveBtn = document.getElementById("fab-move-btn");
+  const cancelBtn = document.getElementById("fab-cancel-btn");
+  const progWrap = document.getElementById("fab-prog-wrap");
+  const progBar = document.getElementById("fab-prog-bar");
+  const countEl = document.getElementById("fab-count");
+  const sizeEl = document.getElementById("fab-size");
+
   const groups = {};
+  let totalFiles = 0;
   for (const [p, info] of selected.entries()) {
     const cat = info.category || "manual";
     (groups[cat] ||= []).push(p);
+    totalFiles++;
   }
-  let movedTotal = 0, bytesTotal = 0;
-  for (const [cat, paths] of Object.entries(groups)) {
-    const res = await api("/api/quarantine/move", {
-      method: "POST",
-      body: JSON.stringify({ paths, category: cat }),
-    });
-    movedTotal += res.moved_count;
-    bytesTotal += res.moved_bytes;
+
+  if (moveBtn) { moveBtn.disabled = true; moveBtn.textContent = "⏳ Memindahkan..."; }
+  if (cancelBtn) cancelBtn.disabled = true;
+  if (progWrap) progWrap.style.display = "block";
+  if (progBar) progBar.style.width = "2%";
+
+  let movedTotal = 0, bytesTotal = 0, processed = 0, errCount = 0;
+  const CHUNK_SIZE = 200;
+  try {
+    for (const [cat, paths] of Object.entries(groups)) {
+      for (let i = 0; i < paths.length; i += CHUNK_SIZE) {
+        const chunk = paths.slice(i, i + CHUNK_SIZE);
+        const res = await api("/api/quarantine/move", {
+          method: "POST",
+          body: JSON.stringify({ paths: chunk, category: cat }),
+        });
+        movedTotal += res.moved_count || 0;
+        bytesTotal += res.moved_bytes || 0;
+        errCount += (res.errors || []).length;
+        processed += chunk.length;
+        const pct = Math.min(100, Math.round((processed / totalFiles) * 100));
+        if (countEl) countEl.textContent = `⏳ Memindahkan ${processed.toLocaleString("id-ID")} / ${totalFiles.toLocaleString("id-ID")} (${pct}%)`;
+        if (sizeEl) sizeEl.textContent = `Berhasil ${movedTotal.toLocaleString("id-ID")} file (${fmtSize(bytesTotal)})`;
+        if (progBar) progBar.style.width = `${pct}%`;
+      }
+    }
+    selected.clear();
+    cache = {};
+    const errNote = errCount ? ` (${errCount} gagal/sudah pindah)` : "";
+    showToast(`Dipindahkan ${movedTotal.toLocaleString("id-ID")} file (${fmtSize(bytesTotal)}) ke _ReviewHapus${errNote}`);
+    refreshQuarantineBadge();
+    renderTab(currentTab, true);
+  } catch (e) {
+    showToast(`Gagal memindahkan: ${e.message || e}`);
+  } finally {
+    isQuarantining = false;
+    if (moveBtn) { moveBtn.disabled = false; moveBtn.textContent = "Pindah ke Karantina"; }
+    if (cancelBtn) cancelBtn.disabled = false;
+    if (progWrap) progWrap.style.display = "none";
+    updateFab();
   }
-  selected.clear();
-  updateFab();
-  cache = {};
-  showToast(`Dipindahkan ${movedTotal} file (${fmtSize(bytesTotal)}) ke _ReviewHapus`);
-  refreshQuarantineBadge();
-  renderTab(currentTab, true);
 }
 
 function openPreview(path, ext, rel, size, category="") {
