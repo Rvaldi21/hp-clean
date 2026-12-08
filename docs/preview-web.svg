@@ -1,0 +1,167 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="540" viewBox="0 0 880 540" role="img" aria-label="hp-clean Mobile Web Gallery Preview">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1020"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="accentGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#4f8cff"/>
+      <stop offset="100%" stop-color="#7c5cff"/>
+    </linearGradient>
+    <linearGradient id="photo1" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#2563eb"/>
+      <stop offset="100%" stop-color="#0ea5e9"/>
+    </linearGradient>
+    <linearGradient id="photo2" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1d4ed8"/>
+      <stop offset="100%" stop-color="#0284c7"/>
+    </linearGradient>
+    <linearGradient id="photoBlur" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#475569"/>
+      <stop offset="100%" stop-color="#1e293b"/>
+    </linearGradient>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="125%">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#000000" flood-opacity="0.45"/>
+    </filter>
+  </defs>
+
+  <rect width="880" height="540" rx="20" fill="url(#bgGrad)"/>
+
+  <!-- Subtle background glow -->
+  <circle cx="230" cy="120" r="180" fill="#4f8cff" opacity="0.08"/>
+  <circle cx="660" cy="410" r="200" fill="#7c5cff" opacity="0.08"/>
+
+  <!-- LEFT PHONE: Ringkasan Penyimpanan -->
+  <g transform="translate(62, 34)" filter="url(#shadow)">
+    <rect width="340" height="472" rx="30" fill="#0f1117" stroke="#2c3446" stroke-width="2.5"/>
+    <!-- Notch -->
+    <rect x="128" y="10" width="84" height="6" rx="3" fill="#2c3446"/>
+
+    <!-- Header -->
+    <text x="20" y="42" fill="#eef2f8" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="16" font-weight="700">hp-clean</text>
+    <rect x="192" y="26" width="128" height="22" rx="11" fill="#202634"/>
+    <text x="256" y="41" text-anchor="middle" fill="#9aa6be" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="10.5" font-weight="600">Karantina: 18 (1.4 GB)</text>
+
+    <!-- Tabs -->
+    <rect x="16" y="56" width="78" height="24" rx="12" fill="#4f8cff"/>
+    <text x="55" y="72" text-anchor="middle" fill="#ffffff" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="11" font-weight="600">Ringkasan</text>
+    <rect x="100" y="56" width="66" height="24" rx="12" fill="#181c25" stroke="#2c3446"/>
+    <text x="133" y="72" text-anchor="middle" fill="#9aa6be" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="11" font-weight="600">Duplikat</text>
+    <rect x="172" y="56" width="82" height="24" rx="12" fill="#181c25" stroke="#2c3446"/>
+    <text x="213" y="72" text-anchor="middle" fill="#9aa6be" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="11" font-weight="600">Mirip &amp; Blur</text>
+    <rect x="260" y="56" width="64" height="24" rx="12" fill="#181c25" stroke="#2c3446"/>
+    <text x="292" y="72" text-anchor="middle" fill="#9aa6be" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="11" font-weight="600">Sampah</text>
+
+    <line x1="0" y1="90" x2="340" y2="90" stroke="#2c3446"/>
+
+    <!-- Storage Card -->
+    <rect x="16" y="104" width="308" height="86" rx="12" fill="#181c25" stroke="#2c3446"/>
+    <text x="30" y="126" fill="#eef2f8" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="13" font-weight="700">Penyimpanan Internal</text>
+    <rect x="256" y="112" width="54" height="20" rx="6" fill="#202634" stroke="#2c3446"/>
+    <text x="283" y="126" text-anchor="middle" fill="#eef2f8" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="10">Refresh</text>
+    <rect x="30" y="140" width="280" height="9" rx="4.5" fill="#202634"/>
+    <rect x="30" y="140" width="188" height="9" rx="4.5" fill="url(#accentGrad)"/>
+    <text x="30" y="172" fill="#9aa6be" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="11.5">Terpakai 86.4 GB (67.5%)</text>
+    <text x="310" y="172" text-anchor="end" fill="#34c77b" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="11.5" font-weight="600">Sisa 41.6 GB</text>
+
+    <!-- Top Folders Card -->
+    <rect x="16" y="202" width="308" height="148" rx="12" fill="#181c25" stroke="#2c3446"/>
+    <text x="30" y="224" fill="#eef2f8" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="13" font-weight="700">Folder Terbesar</text>
+
+    <text x="30" y="248" fill="#eef2f8" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="12">Download</text>
+    <text x="112" y="248" fill="#9aa6be" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="11">(412 file)</text>
+    <text x="310" y="248" text-anchor="end" fill="#eef2f8" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="12" font-weight="700">18.4 GB</text>
+    <line x1="30" y1="258" x2="310" y2="258" stroke="#2c3446"/>
+
+    <text x="30" y="278" fill="#eef2f8" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="12">DCIM/Camera</text>
+    <text x="128" y="278" fill="#9aa6be" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="11">(1,240 file)</text>
+    <text x="310" y="278" text-anchor="end" fill="#eef2f8" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="12" font-weight="700">9.2 GB</text>
+    <line x1="30" y1="288" x2="310" y2="288" stroke="#2c3446"/>
+
+    <text x="30" y="308" fill="#eef2f8" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="12">WhatsApp Media</text>
+    <text x="142" y="308" fill="#9aa6be" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="11">(4,890 file)</text>
+    <text x="310" y="308" text-anchor="end" fill="#eef2f8" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="12" font-weight="700">4.6 GB</text>
+    <line x1="30" y1="318" x2="310" y2="318" stroke="#2c3446"/>
+
+    <text x="30" y="338" fill="#eef2f8" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="12">DCIM/Screenshots</text>
+    <text x="148" y="338" fill="#9aa6be" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="11">(320 file)</text>
+    <text x="310" y="338" text-anchor="end" fill="#eef2f8" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="12" font-weight="700">340 MB</text>
+
+    <!-- Categories Card -->
+    <rect x="16" y="362" width="308" height="92" rx="12" fill="#181c25" stroke="#2c3446"/>
+    <text x="30" y="384" fill="#eef2f8" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="13" font-weight="700">Berdasarkan Kategori</text>
+    <text x="30" y="408" fill="#eef2f8" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="12">Video (284) · Foto (5,120)</text>
+    <text x="310" y="408" text-anchor="end" fill="#4f8cff" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="12" font-weight="700">15.8 GB</text>
+    <line x1="30" y1="418" x2="310" y2="418" stroke="#2c3446"/>
+    <text x="30" y="438" fill="#eef2f8" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="12">APK &amp; Arsip Lama (46)</text>
+    <text x="310" y="438" text-anchor="end" fill="#f5b041" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="12" font-weight="700">12.4 GB</text>
+  </g>
+
+  <!-- RIGHT PHONE: Deteksi Foto Mirip & Blur -->
+  <g transform="translate(478, 34)" filter="url(#shadow)">
+    <rect width="340" height="472" rx="30" fill="#0f1117" stroke="#2c3446" stroke-width="2.5"/>
+    <rect x="128" y="10" width="84" height="6" rx="3" fill="#2c3446"/>
+
+    <!-- Header -->
+    <text x="20" y="42" fill="#eef2f8" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="16" font-weight="700">hp-clean</text>
+    <rect x="192" y="26" width="128" height="22" rx="11" fill="#202634"/>
+    <text x="256" y="41" text-anchor="middle" fill="#9aa6be" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="10.5" font-weight="600">127.0.0.1:8765</text>
+
+    <!-- Tabs -->
+    <rect x="16" y="56" width="76" height="24" rx="12" fill="#181c25" stroke="#2c3446"/>
+    <text x="54" y="72" text-anchor="middle" fill="#9aa6be" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="11" font-weight="600">Ringkasan</text>
+    <rect x="98" y="56" width="66" height="24" rx="12" fill="#181c25" stroke="#2c3446"/>
+    <text x="131" y="72" text-anchor="middle" fill="#9aa6be" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="11" font-weight="600">Duplikat</text>
+    <rect x="170" y="56" width="86" height="24" rx="12" fill="url(#accentGrad)"/>
+    <text x="213" y="72" text-anchor="middle" fill="#ffffff" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="11" font-weight="600">Mirip &amp; Blur</text>
+    <rect x="262" y="56" width="62" height="24" rx="12" fill="#181c25" stroke="#2c3446"/>
+    <text x="293" y="72" text-anchor="middle" fill="#9aa6be" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="11" font-weight="600">Galeri</text>
+
+    <line x1="0" y1="90" x2="340" y2="90" stroke="#2c3446"/>
+
+    <!-- Smart Summary Card -->
+    <rect x="16" y="104" width="308" height="74" rx="12" fill="#181c25" stroke="#2c3446"/>
+    <text x="30" y="125" fill="#eef2f8" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="12.5" font-weight="700">Selesai analisis 180 foto (DCIM/Camera)</text>
+    <rect x="30" y="138" width="124" height="26" rx="13" fill="#4f8cff"/>
+    <text x="92" y="155" text-anchor="middle" fill="#ffffff" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="11" font-weight="600">Foto Mirip (24)</text>
+    <rect x="162" y="138" width="124" height="26" rx="13" fill="#202634" stroke="#2c3446"/>
+    <text x="224" y="155" text-anchor="middle" fill="#f5b041" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="11" font-weight="600">Blur / Gelap (9)</text>
+
+    <!-- Similar Group Card -->
+    <rect x="16" y="190" width="308" height="202" rx="12" fill="#181c25" stroke="#2c3446"/>
+    <rect x="28" y="202" width="108" height="20" rx="6" fill="#133425"/>
+    <text x="82" y="216" text-anchor="middle" fill="#34c77b" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="10" font-weight="700">TERBAIK (SIMPAN)</text>
+    <text x="312" y="216" text-anchor="end" fill="#9aa6be" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="11">3 foto mirip · hemat 8.4 MB</text>
+
+    <!-- Keep item -->
+    <rect x="28" y="230" width="284" height="46" rx="9" fill="#202634"/>
+    <rect x="36" y="237" width="32" height="32" rx="6" fill="url(#photo1)"/>
+    <circle cx="48" cy="248" r="4" fill="#fef08a"/>
+    <path d="M36 264 L46 254 L54 261 L60 256 L68 264 L68 269 L36 269 Z" fill="#0f172a" opacity="0.55"/>
+    <text x="78" y="250" fill="#eef2f8" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="11.5" font-weight="600">IMG_20260512_173011.jpg</text>
+    <text x="78" y="265" fill="#34c77b" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="10.5">4.5 MB · ketajaman 284 (paling tajam)</text>
+
+    <!-- Similar 1 (selected) -->
+    <rect x="28" y="284" width="284" height="46" rx="9" fill="#202634" stroke="#ef5350" stroke-width="1.8"/>
+    <rect x="36" y="291" width="32" height="32" rx="6" fill="url(#photo2)"/>
+    <rect x="78" y="294" width="60" height="16" rx="4" fill="#322354"/>
+    <text x="108" y="305" text-anchor="middle" fill="#c4b5fd" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="9.5" font-weight="700">MIRIP 95%</text>
+    <text x="144" y="306" fill="#eef2f8" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="11">IMG_20260512_173012.jpg</text>
+    <text x="78" y="321" fill="#9aa6be" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="10.5">4.3 MB · DCIM/Camera</text>
+
+    <!-- Similar 2 (selected + blur) -->
+    <rect x="28" y="338" width="284" height="46" rx="9" fill="#202634" stroke="#ef5350" stroke-width="1.8"/>
+    <rect x="36" y="345" width="32" height="32" rx="6" fill="url(#photoBlur)"/>
+    <rect x="78" y="348" width="60" height="16" rx="4" fill="#3d2e14"/>
+    <text x="108" y="359" text-anchor="middle" fill="#f5b041" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="9.5" font-weight="700">BLUR (21)</text>
+    <text x="144" y="360" fill="#eef2f8" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="11">IMG_20260512_173013.jpg</text>
+    <text x="78" y="375" fill="#9aa6be" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="10.5">4.1 MB · DCIM/Camera</text>
+
+    <!-- Floating Action Bar -->
+    <rect x="2" y="410" width="336" height="60" rx="0" fill="#181c25" stroke="#2c3446"/>
+    <text x="18" y="435" fill="#eef2f8" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="12.5" font-weight="700">24 file dipilih</text>
+    <text x="18" y="452" fill="#34c77b" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="11">Hemat 96.4 MB</text>
+    <rect x="192" y="423" width="132" height="32" rx="8" fill="#ef5350"/>
+    <text x="258" y="443" text-anchor="middle" fill="#ffffff" font-family="system-ui,-apple-system,Roboto,sans-serif" font-size="11.5" font-weight="700">Pindah ke Karantina</text>
+  </g>
+</svg>

@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="360" viewBox="0 0 880 360" role="img" aria-label="hp-clean Termux CLI Preview">
+  <defs>
+    <filter id="tshadow" x="-5%" y="-5%" width="110%" height="115%">
+      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#000000" flood-opacity="0.4"/>
+    </filter>
+  </defs>
+
+  <rect x="16" y="12" width="848" height="332" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1.5" filter="url(#tshadow)"/>
+  <!-- Titlebar -->
+  <rect x="16" y="12" width="848" height="34" rx="14" fill="#161b22"/>
+  <rect x="16" y="34" width="848" height="12" fill="#161b22"/>
+  <circle cx="38" cy="29" r="6" fill="#ff5f56"/>
+  <circle cx="58" cy="29" r="6" fill="#ffbd2e"/>
+  <circle cx="78" cy="29" r="6" fill="#27c93f"/>
+  <text x="440" y="33" text-anchor="middle" fill="#8b949e" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12">Termux — hp-clean v1.1.0</text>
+
+  <!-- Terminal text -->
+  <g font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="13">
+    <text x="36" y="74" fill="#34c77b">~ $</text>
+    <text x="68" y="74" fill="#eef2f8" font-weight="700">hp-clean audit</text>
+
+    <text x="36" y="100" fill="#eef2f8" font-weight="700">=== RINGKASAN PENYIMPANAN HP ===</text>
+    <text x="36" y="122" fill="#c9d1d9">Memori Internal: <tspan fill="#ffffff" font-weight="700">86.4 GB</tspan> / 128.0 GB (67.5%) | Sisa: <tspan fill="#34c77b" font-weight="700">41.6 GB</tspan></text>
+    <text x="36" y="142" fill="#c9d1d9">Total Terpindai: <tspan fill="#ffffff" font-weight="700">34.8 GB</tspan> (7,412 file)</text>
+
+    <text x="36" y="168" fill="#58a6ff" font-weight="700">Folder Terbesar:</text>
+    <text x="48" y="188" fill="#c9d1d9">1.   18.4 GB  (  412 file)  Download</text>
+    <text x="48" y="206" fill="#c9d1d9">2.    9.2 GB  (1,240 file)  DCIM/Camera</text>
+    <text x="48" y="224" fill="#c9d1d9">3.    4.6 GB  (4,890 file)  Android/media/com.whatsapp</text>
+
+    <text x="36" y="256" fill="#34c77b">~ $</text>
+    <text x="68" y="256" fill="#eef2f8" font-weight="700">hp-clean similar --quarantine</text>
+    <text x="36" y="278" fill="#c9d1d9">Terpindai: 640 foto | Grup mirip: <tspan fill="#ffffff" font-weight="700">14</tspan> | Kandidat: <tspan fill="#f5b041" font-weight="700">29</tspan> | Potensi hemat: <tspan fill="#34c77b" font-weight="700">112.6 MB</tspan></text>
+    <text x="48" y="298" fill="#34c77b">SIMPAN : <tspan fill="#c9d1d9">DCIM/Camera/IMG_20260512_173011.jpg (4.5 MB)</tspan></text>
+    <text x="48" y="316" fill="#c4b5fd">MIRIP  : <tspan fill="#c9d1d9">DCIM/Camera/IMG_20260512_173012.jpg (4.3 MB) → _ReviewHapus/foto_mirip</tspan></text>
+  </g>
+</svg>

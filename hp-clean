@@ -30,6 +30,8 @@ import urllib.parse
 from dataclasses import dataclass, asdict
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
+__version__ = "1.1.0"
+
 STORAGE_ROOT = pathlib.Path("/storage/emulated/0")
 QUARANTINE_DIR = STORAGE_ROOT / "_ReviewHapus"
 MANIFEST_PATH = QUARANTINE_DIR / "_manifest.json"
@@ -826,6 +828,211 @@ def browse_folder_files(
     }
 
 
+def list_folder_photos(folder_rel: str, limit: int = 300) -> Dict[str, Any]:
+    """Return image files in a folder for client-side dHash / blur analysis."""
+    target = (STORAGE_ROOT / folder_rel).resolve()
+    if not is_within_storage(target) or not target.exists() or not target.is_dir():
+        raise ValueError("Folder tidak valid")
+
+    browser_img_exts = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".avif"}
+    entries: List[Dict[str, Any]] = []
+    for fe in iter_files([target]):
+        if fe.ext in browser_img_exts and fe.size >= 2048:
+            entries.append(asdict(fe))
+
+    entries.sort(key=lambda x: x["mtime"], reverse=True)
+    total_count = len(entries)
+    if limit > 0:
+        entries = entries[:limit]
+    return {
+        "folder": folder_rel,
+        "total_count": total_count,
+        "returned_count": len(entries),
+        "items": entries,
+    }
+
+
+def _dhash_and_quality_pil(path: pathlib.Path) -> Optional[Tuple[int, float, float]]:
+    """Compute 64-bit dHash, Laplacian sharpness score, and mean brightness using Pillow."""
+    try:
+        from PIL import Image  # type: ignore
+    except ImportError:
+        return None
+    try:
+        with Image.open(path) as im:
+            gray = im.convert("L")
+            # 9x8 for 64-bit dHash
+            small = gray.resize((9, 8))
+            px = list(small.getdata())
+            h = 0
+            bit = 0
+            for y in range(8):
+                row = y * 9
+                for x in range(8):
+                    if px[row + x] > px[row + x + 1]:
+                        h |= (1 << bit)
+                    bit += 1
+            # 64x64 for sharpness & brightness
+            q = gray.resize((64, 64))
+            qpx = list(q.getdata())
+            mean_b = sum(qpx) / len(qpx)
+            lap_vals = []
+            for y in range(1, 63):
+                r = y * 64
+                for x in range(1, 63):
+                    v = (
+                        -4 * qpx[r + x]
+                        + qpx[r + x - 1]
+                        + qpx[r + x + 1]
+                        + qpx[r - 64 + x]
+                        + qpx[r + 64 + x]
+                    )
+                    lap_vals.append(v)
+            l_mean = sum(lap_vals) / len(lap_vals)
+            sharpness = sum((v - l_mean) ** 2 for v in lap_vals) / len(lap_vals)
+            return h, sharpness, mean_b
+    except Exception:
+        return None
+
+
+def scan_similar_photos(
+    custom_path: Optional[str] = None,
+    window_seconds: int = 5,
+    max_hamming: int = 10,
+    limit: int = 400,
+) -> Dict[str, Any]:
+    """
+    Cari foto mirip / burst & foto blur/gelap:
+    - Jika Pillow (PIL) tersedia: gunakan visual dHash 64-bit + skor ketajaman & kecerahan.
+    - Jika tidak (zero-dependency): kelompokkan foto burst yang diambil berdekatan (<= window_seconds).
+    """
+    if custom_path:
+        roots = resolve_scan_roots(custom_path)
+    else:
+        roots = [
+            STORAGE_ROOT / r
+            for r in ("DCIM/Camera", "Pictures")
+            if (STORAGE_ROOT / r).exists()
+        ]
+        if not roots:
+            roots = resolve_scan_roots(None)
+
+    photos: List[FileEntry] = []
+    for fe in iter_files(roots):
+        if fe.ext in IMAGE_EXTS and not is_screenshot(pathlib.Path(fe.path)) and fe.size >= 4096:
+            photos.append(fe)
+
+    photos.sort(key=lambda x: x.mtime, reverse=True)
+    scanned_total = len(photos)
+    if limit > 0:
+        photos = photos[:limit]
+
+    has_pil = False
+    try:
+        import PIL.Image  # type: ignore  # noqa: F401
+        has_pil = True
+    except ImportError:
+        has_pil = False
+
+    groups: List[Dict[str, Any]] = []
+    blur_items: List[Dict[str, Any]] = []
+
+    if has_pil:
+        analyzed: List[Tuple[FileEntry, int, float, float]] = []
+        for fe in photos:
+            res = _dhash_and_quality_pil(pathlib.Path(fe.path))
+            if res is None:
+                continue
+            h, sharp, bright = res
+            analyzed.append((fe, h, sharp, bright))
+            if sharp < 35.0 or bright < 22.0 or bright > 245.0:
+                reason = "Gelap" if bright < 22.0 else ("Terlalu Terang" if bright > 245.0 else "Blur")
+                d = asdict(fe)
+                d["sharpness"] = round(sharp, 1)
+                d["brightness"] = round(bright, 1)
+                d["reason"] = reason
+                blur_items.append(d)
+
+        used = [False] * len(analyzed)
+        for i in range(len(analyzed)):
+            if used[i]:
+                continue
+            fe_i, h_i, s_i, b_i = analyzed[i]
+            cluster = [(fe_i, s_i, b_i)]
+            used[i] = True
+            for j in range(i + 1, len(analyzed)):
+                if used[j]:
+                    continue
+                fe_j, h_j, s_j, b_j = analyzed[j]
+                if (h_i ^ h_j).bit_count() <= max_hamming:
+                    cluster.append((fe_j, s_j, b_j))
+                    used[j] = True
+            if len(cluster) > 1:
+                cluster.sort(key=lambda x: (x[1], x[0].size), reverse=True)
+                keep_fe, keep_s, _ = cluster[0]
+                similars = []
+                for fe_c, s_c, _ in cluster[1:]:
+                    d = asdict(fe_c)
+                    d["sharpness"] = round(s_c, 1)
+                    similars.append(d)
+                keep_d = asdict(keep_fe)
+                keep_d["sharpness"] = round(keep_s, 1)
+                groups.append({
+                    "keep": keep_d,
+                    "similars": similars,
+                    "wasted_bytes": sum(x["size"] for x in similars),
+                })
+        blur_items.sort(key=lambda x: x["sharpness"])
+        mode = "visual_dhash"
+    else:
+        # Zero-dependency fallback: group burst photos taken within window_seconds in the same folder
+        by_dir: Dict[str, List[FileEntry]] = collections.defaultdict(list)
+        for fe in photos:
+            by_dir[str(pathlib.Path(fe.path).parent)].append(fe)
+
+        for _, lst in by_dir.items():
+            lst.sort(key=lambda x: x.mtime)
+            cur: List[FileEntry] = []
+            for fe in lst:
+                if not cur or (fe.mtime - cur[-1].mtime) <= window_seconds:
+                    cur.append(fe)
+                else:
+                    if len(cur) > 1:
+                        cur_sorted = sorted(cur, key=lambda x: x.size, reverse=True)
+                        similars = [asdict(x) for x in cur_sorted[1:]]
+                        groups.append({
+                            "keep": asdict(cur_sorted[0]),
+                            "similars": similars,
+                            "wasted_bytes": sum(x["size"] for x in similars),
+                        })
+                    cur = [fe]
+            if len(cur) > 1:
+                cur_sorted = sorted(cur, key=lambda x: x.size, reverse=True)
+                similars = [asdict(x) for x in cur_sorted[1:]]
+                groups.append({
+                    "keep": asdict(cur_sorted[0]),
+                    "similars": similars,
+                    "wasted_bytes": sum(x["size"] for x in similars),
+                })
+        mode = "burst_time"
+
+    groups.sort(key=lambda g: g["wasted_bytes"], reverse=True)
+    similar_count = sum(len(g["similars"]) for g in groups)
+    reclaimable = sum(g["wasted_bytes"] for g in groups)
+    return {
+        "mode": mode,
+        "scanned_photos": len(photos),
+        "total_photos_found": scanned_total,
+        "group_count": len(groups),
+        "similar_count": similar_count,
+        "reclaimable_bytes": reclaimable,
+        "groups": groups,
+        "blur_count": len(blur_items),
+        "blur_bytes": sum(x["size"] for x in blur_items),
+        "blur_items": blur_items,
+    }
+
+
 # -------------------- Web UI (Mobile Gallery Cleaner) --------------------
 
 WEB_HTML = r"""<!DOCTYPE html>
@@ -883,10 +1090,25 @@ WEB_HTML = r"""<!DOCTYPE html>
   .btn-danger { background: var(--danger); border-color: var(--danger); color: #fff; }
   .btn-ok { background: var(--ok); border-color: var(--ok); color: #0b1a10; }
   .btn-sm { padding: 6px 10px; font-size: 12px; }
-  select, input[type="number"] {
+  select, input[type="number"], input[type="search"] {
     background: var(--card2); color: var(--text); border: 1px solid var(--border);
     border-radius: 8px; padding: 7px 10px; font-size: 13px;
   }
+  .search-input { width: 100%; margin-top: 8px; }
+  .tag-sim { background: rgba(139,92,246,0.22); color: #c4b5fd; padding: 2px 6px; border-radius: 6px; font-size: 11px; font-weight: 700; }
+  .tag-blur { background: rgba(245,176,65,0.2); color: var(--warn); padding: 2px 6px; border-radius: 6px; font-size: 11px; font-weight: 700; }
+  .tag-dark { background: rgba(148,163,184,0.22); color: #cbd5e1; padding: 2px 6px; border-radius: 6px; font-size: 11px; font-weight: 700; }
+  .tile .score-badge {
+    position: absolute; bottom: 44px; left: 6px; background: rgba(15,17,23,0.82); color: #fff;
+    padding: 2px 6px; border-radius: 6px; font-size: 10px; font-weight: 700; backdrop-filter: blur(4px);
+  }
+  .sub-pills { display: flex; gap: 6px; margin-top: 10px; flex-wrap: wrap; }
+  .sub-pill {
+    border: 1px solid var(--border); background: var(--card2); color: var(--muted);
+    padding: 6px 11px; border-radius: 999px; font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+  .sub-pill.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+  .modal-actions { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; justify-content: center; }
   .bar-bg { height: 8px; background: var(--card2); border-radius: 999px; overflow: hidden; margin: 6px 0; }
   .bar-fill { height: 100%; background: var(--accent); border-radius: 999px; }
   .stat-row { display: flex; justify-content: space-between; padding: 6px 0; border-bottom: 1px solid var(--border); font-size: 13px; }
@@ -976,6 +1198,7 @@ WEB_HTML = r"""<!DOCTYPE html>
   <div class="tabs">
     <button class="tab active" data-tab="audit">Ringkasan</button>
     <button class="tab" data-tab="dupes">Duplikat</button>
+    <button class="tab" data-tab="smart">✨ Mirip &amp; Blur</button>
     <button class="tab" data-tab="screenshots">Screenshot</button>
     <button class="tab" data-tab="large">File Besar</button>
     <button class="tab" data-tab="junk">Sampah</button>
@@ -1000,7 +1223,10 @@ WEB_HTML = r"""<!DOCTYPE html>
 <div class="modal" id="modal" onclick="closeModal()">
   <div id="modal-body" onclick="event.stopPropagation()"></div>
   <div class="modal-caption" id="modal-cap"></div>
-  <button class="btn btn-sm" style="margin-top:12px" onclick="closeModal()">Tutup</button>
+  <div class="modal-actions" onclick="event.stopPropagation()">
+    <button class="btn btn-danger btn-sm" id="modal-sel-btn" style="display:none" onclick="toggleSelectFromModal()">Pilih untuk Karantina</button>
+    <button class="btn btn-sm" onclick="closeModal()">Tutup</button>
+  </div>
 </div>
 
 <div class="toast" id="toast"></div>
@@ -1013,7 +1239,9 @@ const VID_EXTS = new Set([".mp4",".mkv",".mov",".webm",".3gp",".m4v"]);
 let currentTab = "audit";
 let selected = new Map(); // path -> {size, category}
 let cache = {};
-let browseState = { folder: "", sort: "newest", mediaOnly: true, offset: 0, items: [], total: 0 };
+let browseState = { folder: "", sort: "newest", mediaOnly: true, query: "", offset: 0, items: [], total: 0 };
+let smartState = { folder: "", limit: 180, sensitivity: 10, running: false, stopFlag: false, subTab: "similar", result: null };
+let modalItem = null;
 
 function fmtSize(b) {
   const units = ["B","KB","MB","GB","TB"];
@@ -1114,7 +1342,7 @@ async function quarantineSelected() {
   renderTab(currentTab, true);
 }
 
-function openPreview(path, ext, rel, size) {
+function openPreview(path, ext, rel, size, category="") {
   const body = document.getElementById("modal-body");
   if (IMG_EXTS.has(ext)) {
     body.innerHTML = `<img src="${fileUrl(path)}" alt="">`;
@@ -1124,14 +1352,37 @@ function openPreview(path, ext, rel, size) {
     body.innerHTML = `<div class="card" style="padding:24px;text-align:center">Preview tidak tersedia untuk file <b>${esc(ext || "ini")}</b></div>`;
   }
   document.getElementById("modal-cap").textContent = `${rel} • ${fmtSize(size)}`;
+  const selBtn = document.getElementById("modal-sel-btn");
+  if (category && currentTab !== "quarantine") {
+    modalItem = { path, size, category };
+    selBtn.style.display = "inline-block";
+    updateModalSelBtn();
+  } else {
+    modalItem = null;
+    selBtn.style.display = "none";
+  }
   document.getElementById("modal").classList.add("show");
+}
+function updateModalSelBtn() {
+  if (!modalItem) return;
+  const selBtn = document.getElementById("modal-sel-btn");
+  const isSel = selected.has(modalItem.path);
+  selBtn.textContent = isSel ? "✓ Terpilih (Ketuk untuk Batal)" : "Pilih untuk Karantina";
+  selBtn.className = isSel ? "btn btn-ok btn-sm" : "btn btn-danger btn-sm";
+}
+function toggleSelectFromModal() {
+  if (!modalItem) return;
+  const el = document.querySelector(`[data-path="${CSS.escape(modalItem.path)}"]`);
+  toggleSelect(modalItem.path, modalItem.size, modalItem.category, el);
+  updateModalSelBtn();
 }
 function closeModal() {
   document.getElementById("modal").classList.remove("show");
   document.getElementById("modal-body").innerHTML = "";
+  modalItem = null;
 }
 
-function renderThumbTile(item, category) {
+function renderThumbTile(item, category, extraBadge="") {
   const isSel = selected.has(item.path);
   const isImg = IMG_EXTS.has(item.ext);
   const isVid = VID_EXTS.has(item.ext);
@@ -1141,7 +1392,8 @@ function renderThumbTile(item, category) {
   return `
     <div class="tile ${isSel ? "selected" : ""}" data-path="${esc(item.path)}" onclick="onTileClick(this, ${item.size}, '${esc(category)}')">
       ${mediaHtml}
-      <button class="zoom-btn" onclick="event.stopPropagation(); openPreview(${JSON.stringify(item.path).replace(/"/g,'&quot;')}, '${esc(item.ext)}', ${JSON.stringify(item.rel).replace(/"/g,'&quot;')}, ${item.size})">👁</button>
+      ${extraBadge ? `<div class="score-badge">${extraBadge}</div>` : ""}
+      <button class="zoom-btn" onclick="event.stopPropagation(); openPreview(${JSON.stringify(item.path).replace(/"/g,'&quot;')}, '${esc(item.ext)}', ${JSON.stringify(item.rel).replace(/"/g,'&quot;')}, ${item.size}, '${esc(category)}')">👁</button>
       <div class="check">✓</div>
       <div class="meta">
         <div class="fname">${esc(item.name)}</div>
@@ -1157,8 +1409,8 @@ function renderListItem(item, category, badgeHtml="") {
   const isSel = selected.has(item.path);
   const isImg = IMG_EXTS.has(item.ext);
   const thumb = isImg
-    ? `<img class="list-thumb" loading="lazy" src="${fileUrl(item.path)}" onclick="event.stopPropagation(); openPreview(${JSON.stringify(item.path).replace(/"/g,'&quot;')}, '${esc(item.ext)}', ${JSON.stringify(item.rel).replace(/"/g,'&quot;')}, ${item.size})">`
-    : `<div class="list-icon" onclick="event.stopPropagation(); openPreview(${JSON.stringify(item.path).replace(/"/g,'&quot;')}, '${esc(item.ext)}', ${JSON.stringify(item.rel).replace(/"/g,'&quot;')}, ${item.size})">${esc((item.ext||"FILE").replace(".","").toUpperCase())}</div>`;
+    ? `<img class="list-thumb" loading="lazy" src="${fileUrl(item.path)}" onclick="event.stopPropagation(); openPreview(${JSON.stringify(item.path).replace(/"/g,'&quot;')}, '${esc(item.ext)}', ${JSON.stringify(item.rel).replace(/"/g,'&quot;')}, ${item.size}, '${esc(category)}')">`
+    : `<div class="list-icon" onclick="event.stopPropagation(); openPreview(${JSON.stringify(item.path).replace(/"/g,'&quot;')}, '${esc(item.ext)}', ${JSON.stringify(item.rel).replace(/"/g,'&quot;')}, ${item.size}, '${esc(category)}')">${esc((item.ext||"FILE").replace(".","").toUpperCase())}</div>`;
   return `
     <div class="list-item ${isSel ? "selected" : ""}" data-path="${esc(item.path)}" onclick="onTileClick(this, ${item.size}, '${esc(category)}')">
       ${thumb}
@@ -1243,6 +1495,294 @@ function selectAllDupes() {
     for (const d of g.duplicates) selected.set(d.path, { size: d.size, category: "duplikat" });
   }
   document.querySelectorAll(".list-item[data-path]").forEach(el => {
+    if (selected.has(el.dataset.path)) el.classList.add("selected");
+  });
+  updateFab();
+}
+
+// ---- Smart Photo Analysis (Client-side Canvas dHash + Blur/Dark, Zero Dependencies!) ----
+
+function popcount32(x) {
+  x = x - ((x >>> 1) & 0x55555555);
+  x = (x & 0x33333333) + ((x >>> 2) & 0x33333333);
+  return (((x + (x >>> 4)) & 0x0F0F0F0F) * 0x01010101) >>> 24;
+}
+function hamming64(a, b) {
+  return popcount32(a[0] ^ b[0]) + popcount32(a[1] ^ b[1]);
+}
+
+function analyzeImageCanvas(url) {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        // 9x8 for 64-bit dHash
+        const c1 = document.createElement("canvas");
+        c1.width = 9; c1.height = 8;
+        const ctx1 = c1.getContext("2d", { willReadFrequently: true });
+        ctx1.drawImage(img, 0, 0, 9, 8);
+        const d1 = ctx1.getImageData(0, 0, 9, 8).data;
+        const g1 = new Float32Array(72);
+        for (let i = 0; i < 72; i++) {
+          const p = i * 4;
+          g1[i] = 0.299 * d1[p] + 0.587 * d1[p + 1] + 0.114 * d1[p + 2];
+        }
+        let hi = 0, lo = 0, bit = 0;
+        for (let y = 0; y < 8; y++) {
+          const row = y * 9;
+          for (let x = 0; x < 8; x++) {
+            if (g1[row + x] > g1[row + x + 1]) {
+              if (bit < 32) lo |= (1 << bit);
+              else hi |= (1 << (bit - 32));
+            }
+            bit++;
+          }
+        }
+
+        // 64x64 for Laplacian sharpness variance & brightness
+        const c2 = document.createElement("canvas");
+        c2.width = 64; c2.height = 64;
+        const ctx2 = c2.getContext("2d", { willReadFrequently: true });
+        ctx2.drawImage(img, 0, 0, 64, 64);
+        const d2 = ctx2.getImageData(0, 0, 64, 64).data;
+        const g2 = new Float32Array(4096);
+        let bSum = 0;
+        for (let i = 0; i < 4096; i++) {
+          const p = i * 4;
+          const lum = 0.299 * d2[p] + 0.587 * d2[p + 1] + 0.114 * d2[p + 2];
+          g2[i] = lum;
+          bSum += lum;
+        }
+        const brightness = bSum / 4096;
+        let lapSum = 0, lapSq = 0, lapN = 0;
+        for (let y = 1; y < 63; y++) {
+          const r = y * 64;
+          for (let x = 1; x < 63; x++) {
+            const v = -4 * g2[r + x] + g2[r + x - 1] + g2[r + x + 1] + g2[r - 64 + x] + g2[r + 64 + x];
+            lapSum += v;
+            lapSq += v * v;
+            lapN++;
+          }
+        }
+        const lapMean = lapSum / lapN;
+        const sharpness = (lapSq / lapN) - (lapMean * lapMean);
+        resolve({ hash: [hi, lo], sharpness, brightness });
+      } catch (e) {
+        resolve(null);
+      }
+    };
+    img.onerror = () => resolve(null);
+    img.src = url;
+  });
+}
+
+async function renderSmart() {
+  const app = document.getElementById("app");
+  if (!cache.folders) cache.folders = await api("/api/folders");
+  if (!smartState.folder && cache.folders.length) smartState.folder = cache.folders[0].rel;
+
+  let html = `<div class="card">
+    <h3>✨ Deteksi Foto Mirip &amp; Blur / Gelap</h3>
+    <div class="muted" style="margin-bottom:10px">
+      Analisis visual 100% lokal di browser HP (perceptual dHash + ketajaman Laplacian, tanpa upload &amp; tanpa install library).
+    </div>
+    <div class="row" style="margin-bottom:8px">
+      <select style="flex:1;min-width:150px" ${smartState.running?"disabled":""} onchange="smartState.folder=this.value">
+        ${cache.folders.map(f => `<option value="${esc(f.rel)}" ${f.rel===smartState.folder?"selected":""}>📁 ${esc(f.label)}</option>`).join("")}
+      </select>
+      <select ${smartState.running?"disabled":""} onchange="smartState.limit=Number(this.value)">
+        ${[[100,"100 foto terbaru"],[180,"180 foto terbaru"],[350,"350 foto terbaru"],[0,"Semua foto"]].map(([v,lbl]) => `<option value="${v}" ${v===smartState.limit?"selected":""}>${lbl}</option>`).join("")}
+      </select>
+      <select ${smartState.running?"disabled":""} onchange="smartState.sensitivity=Number(this.value)">
+        <option value="7" ${smartState.sensitivity===7?"selected":""}>Ketat (hampir identik)</option>
+        <option value="10" ${smartState.sensitivity===10?"selected":""}>Normal (disarankan)</option>
+        <option value="13" ${smartState.sensitivity===13?"selected":""}>Longgar (lebih banyak)</option>
+      </select>
+    </div>
+    <div class="row">
+      ${smartState.running
+        ? `<button class="btn btn-danger btn-sm" onclick="smartState.stopFlag=true">⏹ Hentikan</button>`
+        : `<button class="btn btn-primary" onclick="runSmartAnalysis()">🔍 Mulai Analisis Foto</button>`}
+      <span class="muted" id="smart-status">${smartState.running ? "Memindai..." : ""}</span>
+    </div>
+    <div id="smart-prog-wrap" style="display:${smartState.running?"block":"none"};margin-top:8px">
+      <div class="bar-bg"><div class="bar-fill" id="smart-prog-bar" style="width:0%"></div></div>
+    </div>
+  </div>`;
+
+  if (smartState.result && !smartState.running) {
+    const r = smartState.result;
+    html += `<div class="card">
+      <div class="row">
+        <div>
+          <b>Selesai analisis ${r.analyzed} foto</b>
+          <div class="muted">${r.groups.length} grup foto mirip (${r.similarCount} foto · ${fmtSize(r.similarBytes)}) · ${r.blurItems.length} foto blur/gelap (${fmtSize(r.blurBytes)})</div>
+        </div>
+      </div>
+      <div class="sub-pills">
+        <button class="sub-pill ${smartState.subTab==="similar"?"active":""}" onclick="smartState.subTab='similar'; renderSmart()">👯 Foto Mirip (${r.similarCount})</button>
+        <button class="sub-pill ${smartState.subTab==="blur"?"active":""}" onclick="smartState.subTab='blur'; renderSmart()">🌫 Blur / Gelap (${r.blurItems.length})</button>
+      </div>
+    </div>`;
+
+    if (smartState.subTab === "similar") {
+      if (!r.groups.length) {
+        html += `<div class="card muted">Keren! Tidak ditemukan foto mirip/burst di folder ini.</div>`;
+      } else {
+        html += `<div class="card row">
+          <div class="muted">Foto paling tajam otomatis ditandai <b>TERBAIK</b>.</div>
+          <button class="btn btn-primary btn-sm" onclick="selectAllSimilar()">Pilih Semua Foto Mirip (${r.similarCount})</button>
+        </div>`;
+        for (const g of r.groups.slice(0, 60)) {
+          const k = g.keep;
+          html += `<div class="card">
+            <div class="row" style="margin-bottom:8px">
+              <span class="tag-keep">TERBAIK (SIMPAN)</span>
+              <span class="muted">${g.similars.length + 1} foto mirip · hemat ${fmtSize(g.wastedBytes)}</span>
+            </div>
+            <div class="list-item" style="opacity:0.88;cursor:default">
+              <img class="list-thumb" loading="lazy" src="${fileUrl(k.path)}" onclick="openPreview(${JSON.stringify(k.path).replace(/"/g,'&quot;')},'${esc(k.ext)}',${JSON.stringify(k.rel).replace(/"/g,'&quot;')},${k.size})">
+              <div class="list-info">
+                <div class="list-name">${esc(k.name)}</div>
+                <div class="muted" style="font-size:11px">${fmtSize(k.size)} · ketajaman ${Math.round(k.sharpness)}</div>
+              </div>
+            </div>
+            ${g.similars.map(s => renderListItem(s, "foto_mirip", `<span class="tag-sim">MIRIP ${s.simPct}%</span>`)).join("")}
+          </div>`;
+        }
+      }
+    } else {
+      if (!r.blurItems.length) {
+        html += `<div class="card muted">Bagus! Tidak ada foto yang terdeteksi blur ekstrem atau terlalu gelap.</div>`;
+      } else {
+        html += `<div class="card row">
+          <div class="muted">Diurutkan dari yang paling blur / gelap.</div>
+          <button class="btn btn-primary btn-sm" onclick="selectAllBlur()">Pilih Semua Blur/Gelap (${r.blurItems.length})</button>
+        </div>`;
+        html += `<div class="grid">${r.blurItems.slice(0, 120).map(it => renderThumbTile(it, "foto_blur", esc(it.reason))).join("")}</div>`;
+      }
+    }
+  }
+  app.innerHTML = html;
+}
+
+async function runSmartAnalysis() {
+  if (smartState.running) return;
+  smartState.running = true;
+  smartState.stopFlag = false;
+  smartState.result = null;
+  renderSmart();
+
+  try {
+    const data = await api(`/api/photos?folder=${encodeURIComponent(smartState.folder)}&limit=${smartState.limit}`);
+    const items = data.items || [];
+    const total = items.length;
+    const statusEl = () => document.getElementById("smart-status");
+    const barEl = () => document.getElementById("smart-prog-bar");
+
+    if (!total) {
+      smartState.running = false;
+      smartState.result = { analyzed: 0, groups: [], similarCount: 0, similarBytes: 0, blurItems: [], blurBytes: 0 };
+      renderSmart();
+      return;
+    }
+
+    const analyzed = [];
+    const batchSize = 4;
+    for (let i = 0; i < total; i += batchSize) {
+      if (smartState.stopFlag) break;
+      const chunk = items.slice(i, i + batchSize);
+      const resList = await Promise.all(chunk.map(it => analyzeImageCanvas(fileUrl(it.path))));
+      for (let k = 0; k < chunk.length; k++) {
+        if (resList[k]) {
+          analyzed.push(Object.assign({}, chunk[k], resList[k]));
+        }
+      }
+      const done = Math.min(i + batchSize, total);
+      const pct = Math.round((done / total) * 100);
+      if (statusEl()) statusEl().textContent = `Menganalisis ${done}/${total} foto (${pct}%)...`;
+      if (barEl()) barEl().style.width = `${pct}%`;
+      await new Promise(r => setTimeout(r, 0));
+    }
+
+    // Group similar photos using dHash Hamming distance
+    const maxDist = smartState.sensitivity;
+    const used = new Uint8Array(analyzed.length);
+    const groups = [];
+    for (let i = 0; i < analyzed.length; i++) {
+      if (used[i]) continue;
+      const cluster = [analyzed[i]];
+      used[i] = 1;
+      for (let j = i + 1; j < analyzed.length; j++) {
+        if (used[j]) continue;
+        const dist = hamming64(analyzed[i].hash, analyzed[j].hash);
+        if (dist <= maxDist) {
+          cluster.push(Object.assign({ _dist: dist }, analyzed[j]));
+          used[j] = 1;
+        }
+      }
+      if (cluster.length > 1) {
+        cluster.sort((a, b) => (b.sharpness - a.sharpness) || (b.size - a.size));
+        const keep = cluster[0];
+        const similars = cluster.slice(1).map(s => {
+          const d = hamming64(keep.hash, s.hash);
+          return Object.assign({}, s, { simPct: Math.max(50, Math.round((1 - d / 64) * 100)) });
+        });
+        groups.push({
+          keep,
+          similars,
+          wastedBytes: similars.reduce((acc, x) => acc + x.size, 0),
+        });
+      }
+    }
+    groups.sort((a, b) => b.wastedBytes - a.wastedBytes);
+
+    // Flag blurry or very dark/overexposed photos
+    const blurItems = [];
+    for (const it of analyzed) {
+      if (it.brightness < 22) {
+        blurItems.push(Object.assign({}, it, { reason: "🌑 Gelap" }));
+      } else if (it.brightness > 246 && it.sharpness < 80) {
+        blurItems.push(Object.assign({}, it, { reason: "☀ Silau" }));
+      } else if (it.sharpness < 35) {
+        blurItems.push(Object.assign({}, it, { reason: `🌫 Blur (${Math.round(it.sharpness)})` }));
+      }
+    }
+    blurItems.sort((a, b) => a.sharpness - b.sharpness);
+
+    smartState.result = {
+      analyzed: analyzed.length,
+      groups,
+      similarCount: groups.reduce((acc, g) => acc + g.similars.length, 0),
+      similarBytes: groups.reduce((acc, g) => acc + g.wastedBytes, 0),
+      blurItems,
+      blurBytes: blurItems.reduce((acc, x) => acc + x.size, 0),
+    };
+  } catch (e) {
+    showToast(`Gagal analisis: ${e.message}`);
+  } finally {
+    smartState.running = false;
+    renderSmart();
+  }
+}
+
+function selectAllSimilar() {
+  if (!smartState.result) return;
+  for (const g of smartState.result.groups) {
+    for (const s of g.similars) selected.set(s.path, { size: s.size, category: "foto_mirip" });
+  }
+  document.querySelectorAll(".list-item[data-path]").forEach(el => {
+    if (selected.has(el.dataset.path)) el.classList.add("selected");
+  });
+  updateFab();
+}
+
+function selectAllBlur() {
+  if (!smartState.result) return;
+  for (const it of smartState.result.blurItems) {
+    selected.set(it.path, { size: it.size, category: "foto_blur" });
+  }
+  document.querySelectorAll(".tile[data-path]").forEach(el => {
     if (selected.has(el.dataset.path)) el.classList.add("selected");
   });
   updateFab();
@@ -1346,7 +1886,7 @@ async function renderBrowse(reset=false) {
 
   let html = `<div class="card">
     <div class="row" style="margin-bottom:8px">
-      <select style="flex:1;min-width:160px" onchange="browseState.folder=this.value; renderBrowse(true)">
+      <select style="flex:1;min-width:160px" onchange="browseState.folder=this.value; browseState.query=''; renderBrowse(true)">
         ${cache.folders.map(f => `<option value="${esc(f.rel)}" ${f.rel===browseState.folder?"selected":""}>📁 ${esc(f.label)}</option>`).join("")}
       </select>
       <select onchange="browseState.sort=this.value; renderBrowse(true)">
@@ -1363,13 +1903,16 @@ async function renderBrowse(reset=false) {
         <button class="btn btn-primary btn-sm" onclick="selectAllVisible()">Pilih Yang Tampil</button>
       </div>
     </div>
+    <input type="search" class="search-input" placeholder="🔎 Filter nama file..." value="${esc(browseState.query)}" oninput="filterBrowseGrid(this.value)">
     <div class="muted" style="margin-top:6px">${res.total_count} file · Total ${fmtSize(res.total_size)}</div>
   </div>`;
 
   if (!browseState.items.length) {
     html += `<div class="card muted">Folder ini kosong.</div>`;
   } else {
-    html += `<div class="grid">${browseState.items.map(it => renderThumbTile(it, "galeri")).join("")}</div>`;
+    const q = browseState.query.trim().toLowerCase();
+    const visible = q ? browseState.items.filter(it => it.name.toLowerCase().includes(q)) : browseState.items;
+    html += `<div class="grid" id="browse-grid">${visible.map(it => renderThumbTile(it, "galeri")).join("")}</div>`;
     if (browseState.items.length < browseState.total) {
       html += `<div style="text-align:center;margin-top:14px">
         <button class="btn btn-primary" onclick="browseState.offset+=60; renderBrowse(false)">Muat Lebih Banyak (${browseState.items.length}/${browseState.total})</button>
@@ -1377,6 +1920,15 @@ async function renderBrowse(reset=false) {
     }
   }
   app.innerHTML = html;
+}
+
+function filterBrowseGrid(val) {
+  browseState.query = val;
+  const q = val.trim().toLowerCase();
+  const visible = q ? browseState.items.filter(it => it.name.toLowerCase().includes(q)) : browseState.items;
+  window._lastItems = visible;
+  const grid = document.getElementById("browse-grid");
+  if (grid) grid.innerHTML = visible.map(it => renderThumbTile(it, "galeri")).join("") || `<div class="muted">Tidak ada file cocok.</div>`;
 }
 
 function selectAllVisible() {
@@ -1451,6 +2003,7 @@ function renderTab(tab, force=false) {
   updateFab();
   if (tab === "audit") renderAudit(force);
   else if (tab === "dupes") renderDupes(force);
+  else if (tab === "smart") renderSmart();
   else if (tab === "screenshots") renderScreenshots(30, force);
   else if (tab === "large") renderLarge(50, force);
   else if (tab === "junk") renderJunk(force);
@@ -1575,6 +2128,10 @@ def make_web_handler(csrf_token: str):
                     offset = int(qs.get("offset", ["0"])[0])
                     limit = int(qs.get("limit", ["60"])[0])
                     self._send_json(browse_folder_files(folder, sort_by, media_only, offset, limit))
+                elif parsed.path == "/api/photos":
+                    folder = qs.get("folder", ["DCIM/Camera"])[0]
+                    limit = int(qs.get("limit", ["180"])[0])
+                    self._send_json(list_folder_photos(folder, limit))
                 elif parsed.path == "/api/quarantine":
                     items = list_quarantine()
                     self._send_json({
@@ -1750,6 +2307,52 @@ def cmd_dupes(
         print(f"\n{C.DIM}Tips: jalankan 'hp-clean dupes --quarantine' untuk memindahkan semua duplikat ke _ReviewHapus, atau 'hp-clean web' untuk lihat preview fotonya.{C.RESET}")
 
 
+def cmd_similar(
+    custom_path: Optional[str] = None,
+    seconds: int = 5,
+    do_quarantine: bool = False,
+    assume_yes: bool = False,
+) -> None:
+    print(f"{C.CYAN}Mencari foto mirip / burst & kualitas rendah...{C.RESET}")
+    data = scan_similar_photos(custom_path=custom_path, window_seconds=seconds)
+    mode_label = "Visual dHash + Blur (Pillow)" if data["mode"] == "visual_dhash" else f"Burst Shot (rentang <= {seconds} detik)"
+    print(f"\n{C.BOLD}=== FOTO MIRIP / BURST ({mode_label}) ==={C.RESET}")
+    print(
+        f"Terpindai: {data['scanned_photos']:,} foto | "
+        f"Grup mirip: {C.BOLD}{data['group_count']}{C.RESET} | "
+        f"Kandidat: {C.YELLOW}{data['similar_count']}{C.RESET} | "
+        f"Potensi hemat: {C.GREEN}{fmt_size(data['reclaimable_bytes'])}{C.RESET}"
+    )
+
+    if data["mode"] == "burst_time":
+        print(f"{C.DIM}Tip: Jalankan 'hp-clean web --open' lalu buka tab 'Mirip & Blur' untuk deteksi visual dHash & foto blur/gelap tanpa install library!{C.RESET}")
+
+    for i, g in enumerate(data["groups"][:12], 1):
+        print(f"\n  [{i}] {len(g['similars']) + 1} foto mirip (hemat {fmt_size(g['wasted_bytes'])})")
+        print(f"      {C.GREEN}SIMPAN :{C.RESET} {g['keep']['rel']} ({fmt_size(g['keep']['size'])})")
+        for s in g["similars"]:
+            print(f"      {C.MAGENTA}MIRIP  :{C.RESET} {s['rel']} ({fmt_size(s['size'])})")
+    if len(data["groups"]) > 12:
+        print(f"\n  {C.DIM}... dan {len(data['groups']) - 12} grup lainnya.{C.RESET}")
+
+    if data["blur_count"] > 0:
+        print(f"\n{C.BOLD}Foto Blur / Gelap:{C.RESET} {C.YELLOW}{data['blur_count']} foto{C.RESET} ({fmt_size(data['blur_bytes'])})")
+        for b in data["blur_items"][:8]:
+            print(f"  - [{b['reason']}] {fmt_size(b['size']):>8}  {b['rel']}")
+
+    sim_paths = [s["path"] for g in data["groups"] for s in g["similars"]]
+    if do_quarantine and sim_paths:
+        if not assume_yes:
+            ans = input(f"\nPindahkan {len(sim_paths)} foto mirip ({fmt_size(data['reclaimable_bytes'])}) ke _ReviewHapus? [y/N]: ")
+            if ans.strip().lower() not in ("y", "ya", "yes"):
+                print("Dibatalkan.")
+                return
+        res = quarantine_files(sim_paths, category="foto_mirip")
+        print(f"{C.GREEN}Berhasil dipindah ke _ReviewHapus/foto_mirip: {res['moved_count']} file ({fmt_size(res['moved_bytes'])}){C.RESET}")
+    elif sim_paths:
+        print(f"\n{C.DIM}Tips: pakai 'hp-clean similar --quarantine' atau review visual di 'hp-clean web --open'.{C.RESET}")
+
+
 def cmd_screenshots(
     days: int = 30,
     custom_path: Optional[str] = None,
@@ -1905,14 +2508,15 @@ def interactive_menu() -> None:
         print("  1. 🌐 Buka Galeri Web di Browser HP (Paling Enak buat Foto/Video!)")
         print("  2. 📊 Audit Penyimpanan (Lihat folder paling boros)")
         print("  3. 👯 Cari & Karantina File/Foto Duplikat")
-        print("  4. 📱 Cari & Karantina Screenshot Lama")
-        print("  5. 📦 Cari & Pilih File Besar (>= 50 MB)")
-        print("  6. 🗑  Cari Sampah (APK, WhatsApp Sent, Arsip lama, 0-byte)")
-        print("  7. 🛡  Kelola Karantina (Lihat / Pulihkan / Hapus Permanen)")
+        print("  4. ✨ Cari Foto Mirip / Burst Shot")
+        print("  5. 📱 Cari & Karantina Screenshot Lama")
+        print("  6. 📦 Cari & Pilih File Besar (>= 50 MB)")
+        print("  7. 🗑  Cari Sampah (APK, WhatsApp Sent, Arsip lama, 0-byte)")
+        print("  8. 🛡  Kelola Karantina (Lihat / Pulihkan / Hapus Permanen)")
         print("  0. Keluar")
 
         try:
-            choice = input("\nPilih menu [0-7]: ").strip()
+            choice = input("\nPilih menu [0-8]: ").strip()
         except (EOFError, KeyboardInterrupt):
             print()
             return
@@ -1926,16 +2530,18 @@ def interactive_menu() -> None:
         elif choice == "3":
             cmd_dupes(do_quarantine=True)
         elif choice == "4":
+            cmd_similar(do_quarantine=True)
+        elif choice == "5":
             days_s = input("Minimal umur screenshot dalam hari [default 30]: ").strip()
             days = int(days_s) if days_s.isdigit() else 30
             cmd_screenshots(days=days, do_quarantine=True)
-        elif choice == "5":
+        elif choice == "6":
             mb_s = input("Minimal ukuran file dalam MB [default 50]: ").strip()
             min_mb = float(mb_s) if mb_s.replace(".", "", 1).isdigit() else 50.0
             cmd_large(min_mb=min_mb, interactive=True)
-        elif choice == "6":
-            cmd_junk(do_quarantine=True)
         elif choice == "7":
+            cmd_junk(do_quarantine=True)
+        elif choice == "8":
             cmd_quarantine_status()
             sub = input("\n[r] Pulihkan semua  |  [h] Hapus permanen  |  [Enter] Kembali: ").strip().lower()
             if sub == "r":
@@ -1951,6 +2557,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="hp-clean",
         description="Otomasi bersih-bersih file & foto HP Android (Termux) dengan karantina aman & Web Gallery.",
     )
+    p.add_argument("-V", "--version", action="version", version=f"hp-clean {__version__}")
     sub = p.add_subparsers(dest="cmd")
 
     pa = sub.add_parser("audit", help="Audit folder & kategori penyimpanan")
@@ -1961,6 +2568,12 @@ def build_parser() -> argparse.ArgumentParser:
     pd.add_argument("--media", action="store_true", help="Hanya foto & video")
     pd.add_argument("--quarantine", action="store_true", help="Pindahkan duplikat ke _ReviewHapus")
     pd.add_argument("--yes", action="store_true", help="Tanpa konfirmasi")
+
+    psim = sub.add_parser("similar", help="Cari foto mirip / burst shot (& blur jika Pillow terpasang)")
+    psim.add_argument("--path", help="Scan folder tertentu saja")
+    psim.add_argument("--seconds", type=int, default=5, help="Rentang detik untuk deteksi burst (default: 5)")
+    psim.add_argument("--quarantine", action="store_true", help="Pindahkan foto mirip ke _ReviewHapus")
+    psim.add_argument("--yes", action="store_true", help="Tanpa konfirmasi")
 
     ps = sub.add_parser("screenshots", help="Cari screenshot lama")
     ps.add_argument("--days", type=int, default=30, help="Umur minimal hari (default: 30)")
@@ -2012,6 +2625,13 @@ def main() -> None:
                 do_quarantine=args.quarantine,
                 assume_yes=args.yes,
                 only_media=args.media,
+            )
+        elif args.cmd == "similar":
+            cmd_similar(
+                custom_path=args.path,
+                seconds=args.seconds,
+                do_quarantine=args.quarantine,
+                assume_yes=args.yes,
             )
         elif args.cmd == "screenshots":
             cmd_screenshots(
