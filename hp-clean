@@ -31,7 +31,7 @@ import zipfile
 from dataclasses import dataclass, asdict
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-__version__ = "1.3.1"
+__version__ = "1.3.2"
 
 STORAGE_ROOT = pathlib.Path("/storage/emulated/0")
 QUARANTINE_DIR = STORAGE_ROOT / "_ReviewHapus"
@@ -1399,43 +1399,54 @@ def _validate_pkg(pkg: str) -> str:
     return pkg
 
 
+def _run_am_start(args: List[str]) -> Tuple[bool, str]:
+    am_bin = shutil.which("am")
+    if not am_bin:
+        return False, "Perintah 'am' tidak ditemukan di Termux"
+    try:
+        proc = subprocess.run([am_bin, "start"] + args, capture_output=True, text=True, timeout=6)
+        combined = (proc.stdout + "\n" + proc.stderr).strip()
+        if proc.returncode != 0 or "Error:" in combined:
+            return False, combined or f"am exited with code {proc.returncode}"
+        return True, combined
+    except Exception as e:
+        return False, str(e)
+
+
 def trigger_app_uninstall(pkg: str) -> Dict[str, Any]:
+    """
+    Buka layar Uninstall / App Info Android untuk package tertentu.
+    Catatan: APK Termux tidak memiliki izin REQUEST_DELETE_PACKAGES sehingga
+    ACTION_DELETE diblokir diam-diam oleh Android 9+. Sebagai solusi resmi,
+    kita buka halaman App Info (APPLICATION_DETAILS_SETTINGS) di mana tombol
+    Uninstall & Hapus Cache tersedia langsung (atau gunakan rish/adb jika aktif).
+    """
     pkg = _validate_pkg(pkg)
     if pkg == "com.termux" or pkg.startswith("com.termux."):
         raise ValueError("Termux dilindungi agar tidak ter-uninstall secara tidak sengaja")
-    am_bin = shutil.which("am")
-    if not am_bin:
-        raise RuntimeError("Perintah 'am' tidak ditemukan di Termux")
-    subprocess.Popen(
-        [am_bin, "start", "-a", "android.intent.action.DELETE", "-d", f"package:{pkg}"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    return {"ok": True, "package": pkg, "message": f"Dialog uninstall Android dibuka untuk {pkg}"}
+
+    ok, detail = _run_am_start(["-a", "android.settings.APPLICATION_DETAILS_SETTINGS", "-d", f"package:{pkg}"])
+    if not ok:
+        raise RuntimeError(f"Gagal membuka Info Aplikasi: {detail}")
+    return {
+        "ok": True,
+        "package": pkg,
+        "message": f"Halaman App Info dibuka untuk {pkg} — ketuk Uninstall di layar Android.",
+    }
 
 
 def trigger_app_info(pkg: str) -> Dict[str, Any]:
     pkg = _validate_pkg(pkg)
-    am_bin = shutil.which("am")
-    if not am_bin:
-        raise RuntimeError("Perintah 'am' tidak ditemukan di Termux")
-    subprocess.Popen(
-        [am_bin, "start", "-a", "android.settings.APPLICATION_DETAILS_SETTINGS", "-d", f"package:{pkg}"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    ok, detail = _run_am_start(["-a", "android.settings.APPLICATION_DETAILS_SETTINGS", "-d", f"package:{pkg}"])
+    if not ok:
+        raise RuntimeError(f"Gagal membuka App Info: {detail}")
     return {"ok": True, "package": pkg, "message": f"Halaman App Info dibuka untuk {pkg}"}
 
 
 def trigger_apps_settings() -> Dict[str, Any]:
-    am_bin = shutil.which("am")
-    if not am_bin:
-        raise RuntimeError("Perintah 'am' tidak ditemukan di Termux")
-    subprocess.Popen(
-        [am_bin, "start", "-a", "android.settings.MANAGE_APPLICATIONS_SETTINGS"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    ok, detail = _run_am_start(["-a", "android.settings.MANAGE_APPLICATIONS_SETTINGS"])
+    if not ok:
+        raise RuntimeError(f"Gagal membuka Pengaturan Aplikasi: {detail}")
     return {"ok": True, "message": "Pengaturan Aplikasi Android dibuka"}
 
 
@@ -2101,6 +2112,10 @@ function renderAppsList(data) {
     if (it.stale) badges.push(`<span class="tag-blur">${data.has_usage_stats ? "Jarang Dipakai" : "Lama > 90h"}</span>`);
     if (it.is_sideload) badges.push(`<span class="tag-sim">Sideload</span>`);
     if (it.protected) badges.push(`<span class="tag-keep">Termux</span>`);
+    const playHref = `intent://details?id=${encodeURIComponent(it.package)}#Intent;scheme=market;package=com.android.vending;S.browser_fallback_url=${encodeURIComponent("https://play.google.com/store/apps/details?id=" + it.package)};end`;
+    const playBtn = (!it.protected && it.source === "Play Store")
+      ? `<a class="btn btn-danger btn-sm" style="text-decoration:none;display:inline-flex;align-items:center" href="${playHref}" onclick="delete cache.apps">🗑 Uninstall (Play Store)</a>`
+      : `<button class="btn btn-danger btn-sm" ${it.protected?"disabled":""} onclick="uninstallApp(${JSON.stringify(it.package).replace(/"/g,'&quot;')}, ${JSON.stringify(it.name).replace(/"/g,'&quot;')})">🗑 Info / Uninstall</button>`;
     return `<div class="app-card">
       <div class="app-top">
         <div class="app-avatar" style="background:${bg}">
@@ -2114,8 +2129,8 @@ function renderAppsList(data) {
         </div>
       </div>
       <div class="app-actions">
-        <button class="btn btn-sm" onclick="openAppInfo(${JSON.stringify(it.package).replace(/"/g,'&quot;')})">ℹ Info / Cache</button>
-        <button class="btn btn-danger btn-sm" ${it.protected?"disabled":""} onclick="uninstallApp(${JSON.stringify(it.package).replace(/"/g,'&quot;')}, ${JSON.stringify(it.name).replace(/"/g,'&quot;')})">🗑 Uninstall</button>
+        <button class="btn btn-sm" onclick="openAppInfo(${JSON.stringify(it.package).replace(/"/g,'&quot;')})">ℹ App Info</button>
+        ${playBtn}
       </div>
     </div>`;
   }).join("");
@@ -2136,8 +2151,8 @@ async function renderApps(force=false, seq=renderSeq, signal=null) {
   }
 
   const tipText = data.has_usage_stats
-    ? "Riwayat terakhir dipakai terbaca langsung dari sistem (Shizuku/ADB aktif)."
-    : "Tanpa root, Android membatasi log jam buka aplikasi. Kandidat jarang dipakai dideteksi dari umur terakhir update (> 90 hari), ukuran APK, & sumber install. Klik <b>ℹ Info / Cache</b> untuk cek data/cache persisnya.";
+    ? "Riwayat terakhir dipakai terbaca langsung dari sistem (Shizuku/ADB aktif). Untuk tombol <b>ℹ App Info</b>, pastikan Termux punya izin <i>Tampilkan di atas aplikasi lain / Pop-up latar belakang</i>."
+    : "Tombol <b>🗑 Uninstall (Play Store)</b> langsung membuka Play Store dari browser (tanpa izin tambahan). Untuk tombol <b>ℹ App Info</b> (hapus cache/uninstall sideload), aktifkan izin <i>Tampilkan di atas aplikasi lain</i> &amp; <i>Pop-up latar belakang</i> di Pengaturan → Aplikasi → Termux.";
 
   app.innerHTML = `<div class="card">
     <div class="row" style="margin-bottom:6px">
@@ -2176,7 +2191,7 @@ async function renderApps(force=false, seq=renderSeq, signal=null) {
 async function uninstallApp(pkg, name) {
   try {
     await api("/api/apps/uninstall", { method: "POST", body: JSON.stringify({ package: pkg }) });
-    showToast(`Dialog uninstall dibuka untuk ${name}. Setelah klik OK, tekan Refresh.`);
+    showToast(`Membuka App Info ${name} — ketuk Uninstall. (Jika tak muncul, aktifkan izin Pop-up latar belakang untuk Termux)`);
     delete cache.apps;
   } catch (e) {
     showToast(`Gagal: ${e.message}`);
@@ -2186,7 +2201,7 @@ async function uninstallApp(pkg, name) {
 async function openAppInfo(pkg) {
   try {
     await api("/api/apps/info", { method: "POST", body: JSON.stringify({ package: pkg }) });
-    showToast("Membuka halaman App Info di Android...");
+    showToast("Membuka App Info Android... (Jika tak muncul, aktifkan izin Pop-up latar belakang untuk Termux)");
   } catch (e) {
     showToast(`Gagal: ${e.message}`);
   }
